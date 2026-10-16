@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-video-editor"
+version = "0.1.0"
+description = "Local-first personal AI video editor that learns a creator's editing patterns from previous projects, for any content type."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+  "pydantic>=2.6",
+  "click>=8.1",
+  "numpy>=1.26",
+  # Timeline interchange (import reference edits, export drafts to an NLE).
+  "opentimelineio>=0.17",
+  "otio-fcp-adapter>=1.0",
+  "otio-fcpx-xml-adapter>=1.0",
+  "otio-cmx3600-adapter>=1.0",
+]
+
+[project.optional-dependencies]
+# Shot boundary detection with PySceneDetect (falls back to FFmpeg's scdet filter).
+scenes = ["scenedetect>=0.6.4"]
+# Beat/onset analysis with librosa (falls back to a built-in numpy beat tracker).
+audio = ["librosa>=0.10", "soundfile>=0.12"]
+# Local speech transcription (sidecar .srt/.vtt files work without it).
+transcribe = ["faster-whisper>=1.0"]
+# Cloud LLM provider adapter. The OpenAI-compatible adapter (local servers) needs no extra package.
+anthropic = ["anthropic>=0.40"]
+all = [
+  "ai-video-editor[scenes,audio,transcribe,anthropic]",
+]
+dev = [
+  "pytest>=8",
+  "ruff>=0.5",
+  "mypy>=1.10",
+]
+
+[project.scripts]
+ave = "ai_video_editor.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_video_editor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "media: tests that need ffmpeg/ffprobe on PATH",
+  "slow: tests that take more than a few seconds",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["ai_video_editor"]
+mypy_path = "src"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true

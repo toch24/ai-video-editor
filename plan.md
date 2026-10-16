@@ -6,11 +6,13 @@ Build a creator-specific AI video editor that learns an individual creator’s e
 
 This is not just an automatic clipper or a generic “make it engaging” tool. The differentiator is personalization: shot selection, clip duration, sequencing, pacing, music synchronization, transitions, talking/B-roll balance, captions, and other repeatable editorial choices.
 
-The first version should be narrow, testable, and local-first. Do not train a model from scratch or fine-tune an LLM in the MVP.
+The editor is content-type agnostic. Travel videos, vlogs, tutorials, interviews, music videos, short films and feature-length movies all go through the same pipeline. The system never branches on a genre name; it measures the properties that actually change how a video is cut (see section 2a) and learns them per creator.
+
+The first version should be testable and local-first. Do not train a model from scratch or fine-tune an LLM in the MVP.
 
 2. MVP definition
 
-Target one content type first: short travel montages, approximately 30–90 seconds.
+Support any content type from the start, through one generic editing model rather than per-genre code paths. Content type is a free-form tag on a project (e.g. “travel”, “vlog”, “film”) that only scopes which reference projects feed a creator profile, because the same creator often cuts a vlog differently from a travel montage. Typical targets range from 15-second social clips to multi-minute vlogs to long-form narrative assemblies.
 
 The user provides:
 
@@ -34,12 +36,39 @@ The system should:
 MVP non-goals
 
 • Training a foundation model.
-• Supporting every editing genre.
+• Genre-specific feature work (e.g. sports highlight detection, multicam concert sync) before the generic model is proven.
 • Perfect automatic parsing of every Premiere/Resolve project format.
 • Complex motion graphics, masks, compositing, multicamera editing, or advanced color grading.
 • Multiple autonomous agents.
 • Kubernetes, microservices, or cloud deployment.
 • Claiming the system has learned a creator’s style from final MP4s alone.
+
+2a. Content-agnostic editing model
+
+Different content types differ along a small number of measurable axes. The system models those axes directly, measures them from the creator’s reference timelines, and lets explicit preferences override them. No code path checks for “travel” or “vlog”.
+
+Edit driver — what decides where cuts go:
+
+• speech: cuts follow what people say. Selection units are sentence-aligned transcript ranges; cuts never land mid-sentence; padding before/after speech is learned. Typical of vlogs, interviews, tutorials, dialogue scenes.
+• music: cuts follow a music bed. Slot lengths are snapped to the beat grid with a learned beats-per-shot ratio. Typical of travel montages, music videos, trailers.
+• visual: cuts follow picture content and a learned pacing curve. Typical of B-roll sequences, silent or ambient films.
+• mixed: a speech backbone with B-roll cutaways and optional visual/music interludes (e.g. a vlog with a montage intro).
+
+The driver is inferred from reference timelines (speech coverage of the primary track, presence of a music track, cut-to-beat alignment versus chance) and from the new footage (speech coverage), and can be set explicitly.
+
+Ordering — how selected material is sequenced:
+
+• chronological (capture time), source (file name / position in source media), script (follow a script or outline by matching transcript text to script lines, for narrative films and scripted content), or free (the planner decides). Inferred from the rank correlation between timeline order and capture order in reference timelines.
+
+Structure and scale:
+
+• Shot-duration distributions per section (intro/body/outro) and a pacing curve over normalized position, so the same code produces a 20-second social cut or a 20-minute vlog.
+• Overlay/cutaway rate and duration (B-roll over dialogue), jump-cut rate, transition and speed-change rates.
+• Long-form material is planned in sections with a bounded candidate set per section, so a feature-length footage library never goes into one model prompt.
+
+Selection units:
+
+• Speech-bearing footage is cut into transcript-aligned units; non-speech footage into shot-based units trimmed to the best-quality window. Both are scored the same way (quality, relevance to the user’s instructions, similarity to the creator’s historical kept/rejected examples, novelty).
 
 3. Architecture principles
 
@@ -137,7 +166,8 @@ Project
 
 • id
 • name
-• project_type (e.g. travel_montage)
+• content_tags (free-form, e.g. travel, vlog, film; scope profiles only)
+• footage_complete (whether unselected footage is a meaningful negative signal)
 • created_at
 • media_root
 • status
@@ -640,7 +670,7 @@ Acceptance:
 • Optional embedding failure does not break basic search.
 • Results are bounded and relevant to the query/constraints.
 
-Milestone 6 — First personalized montage
+Milestone 6 — First personalized draft edit (any content type)
 
 Deliver:
 

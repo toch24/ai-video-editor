@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# Local configuration and secrets
+.env
+
+# Catalog, caches, analysis files, renders and exports (never commit media)
+data/
+outputs/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.m4v
+*.mts
+*.mxf
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
