@@ -46,27 +46,25 @@ def speech_ranges(ws: Workspace, plan: EditPlan) -> list[tuple[float, float, str
 
 def build_cues(ranges: list[tuple[float, float, str]], *, max_chars: int, max_lines: int
                ) -> list[Cue]:
+    """Wrap each range's text into lines first, then group lines into cues.
+
+    Packing by character count and wrapping afterwards can need one line more than
+    ``max_lines`` and lose it; wrapping first never drops a word. A word longer than a
+    line keeps a line of its own rather than being split.
+    """
     cues: list[Cue] = []
-    limit = max_chars * max_lines
     for start, end, text in ranges:
-        words = text.split()
-        if not words:
+        lines = textwrap.wrap(" ".join(text.split()), max_chars, break_long_words=False,
+                              break_on_hyphens=False)
+        if not lines:
             continue
-        chunks, current = [], ""
-        for word in words:
-            candidate = f"{current} {word}".strip()
-            if len(candidate) > limit and current:
-                chunks.append(current)
-                current = word
-            else:
-                current = candidate
-        chunks.append(current)
-        total_chars = sum(len(c) for c in chunks)
+        groups = [lines[i:i + max_lines] for i in range(0, len(lines), max_lines)]
+        sizes = [len(" ".join(g)) for g in groups]
+        total = max(sum(sizes), 1)
         t = start
-        for chunk in chunks:
-            span = (end - start) * len(chunk) / max(total_chars, 1)
-            wrapped = "\n".join(textwrap.wrap(chunk, max_chars)[:max_lines])
-            cues.append(Cue(round(t, 3), round(t + span, 3), wrapped))
+        for group, size in zip(groups, sizes, strict=True):
+            span = (end - start) * size / total
+            cues.append(Cue(round(t, 3), round(t + span, 3), "\n".join(group)))
             t += span
     return cues
 

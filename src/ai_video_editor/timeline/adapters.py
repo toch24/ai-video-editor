@@ -16,12 +16,16 @@ media assets. Conventions:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ai_video_editor.domain.models import EffectInfo, TrackKind, Transition, TransitionType
 from ai_video_editor.errors import TimelineImportError
+from ai_video_editor.media.timebase import standard_rate
 
 FORMAT_BY_SUFFIX = {
     ".otio": "otio_json",
@@ -131,6 +135,110 @@ def _transition(item, at_start: bool, at_end: bool) -> Transition:
                       raw_name=item.name or ttype or None)
 
 
+def exact_rate(rate: float) -> float:
+    """The exact standard rate ``rate`` stands for (29.97 -> 30000/1001).
+
+    The app carries NTSC rates rounded to three decimals; OTIO only accepts the exact
+    SMPTE values for timecode, and frame grids drift apart if the two are mixed.
+    """
+    snapped = standard_rate(rate)
+    return float(snapped) if snapped is not None else rate
+
+
+# CMX 3600 drop-frame timecode uses ';' before the frames (or an FCM header says so).
+_DROP_FRAME = re.compile(r"^FCM:\s*DROP\s+FRAME|\d\d;\d\d\b", re.MULTILINE | re.IGNORECASE)
+
+
+def edl_rate(text: str, rate: float) -> tuple[float, list[str]]:
+    """The rate to read an EDL at, with a warning when the file overrides ``rate``."""
+    exact = exact_rate(rate)
+    if _DROP_FRAME.search(text) and exact in (30.0, 60.0):
+        # Drop-frame timecode only exists at 30000/1001 and 60000/1001.
+        ntsc = exact * 1000 / 1001
+        return ntsc, [f"drop-frame EDL: read at {ntsc:.3f} fps instead of {rate:g}"]
+    return exact, []
+
+
+# FCPXML times are rational seconds ("1001/30000s"). OTIO's fcpx_xml adapter truncates
+# the format rate to an integer (29.97 -> 29) and has no frame duration for 23.976, so
+# NTSC files are exchanged with it at the integer rate with every time scaled by 1000/1001.
+FCPX_RATES = (24, 25, 30, 50, 60)  # integer rates the OTIO fcpx_xml adapter can write
+_FCPX_TIME = re.compile(
+    r'\b(offset|start|duration|tcStart|audioStart|audioDuration)="(-?\d+)(?:/(\d+))?s"')
+_FCPX_NTSC_FRAME = re.compile(r'frameDuration="1001/(\d+)000s"')
+
+
+def _fcpx_time(value: Fraction) -> str:
+    if value == 0:
+        return "0s"
+    if value.denominator == 1:
+        return f"{value.numerator}s"
+    return f"{value.numerator}/{value.denominator}s"
+
+
+def rescale_fcpx_times(xml: str, factor: Fraction) -> str:
+    """Multiply every FCPXML time attribute by ``factor`` (exact rational arithmetic)."""
+    return _FCPX_TIME.sub(
+        lambda m: f'{m[1]}="{_fcpx_time(Fraction(int(m[2]), int(m[3] or 1)) * factor)}"', xml)
+
+
+def _fcpx_from_ntsc(xml: str) -> str | None:
+    """``xml`` rewritten at the integer rate when it uses NTSC formats, else None."""
+    if not _FCPX_NTSC_FRAME.search(xml):
+        return None
+    xml = _FCPX_NTSC_FRAME.sub(lambda m: f'frameDuration="1/{m[1]}s"', xml)
+    return rescale_fcpx_times(xml, Fraction(1000, 1001))
+
+
+def _rerate(timeline: Any, factor: float) -> None:
+    """Scale every time in ``timeline`` by 1/``factor`` (undoes :func:`_fcpx_from_ntsc`)."""
+    import opentimelineio as otio
+    from opentimelineio.opentime import RationalTime, TimeRange
+
+    def fix(t: RationalTime) -> RationalTime:
+        return RationalTime(t.value, t.rate * factor)
+
+    def fix_range(r: TimeRange | None) -> TimeRange | None:
+        return None if r is None else TimeRange(fix(r.start_time), fix(r.duration))
+
+    for item in timeline.find_children():
+        if isinstance(item, otio.schema.Transition):
+            item.in_offset, item.out_offset = fix(item.in_offset), fix(item.out_offset)
+            continue
+        item.source_range = fix_range(item.source_range)
+        ref = getattr(item, "media_reference", None)
+        if ref is not None and ref.available_range is not None:
+            ref.available_range = fix_range(ref.available_range)
+
+
+def load_otio(path: Path, fmt: str, rate: float | None) -> tuple[Any, float | None, list[str]]:
+    """Read ``path`` with OTIO, working around the adapters' NTSC limits.
+
+    Returns the OTIO result, the rate an EDL was read at, and warnings.
+    """
+    import opentimelineio as otio
+
+    warnings: list[str] = []
+    try:
+        if fmt == "cmx_3600":
+            if rate is None:
+                raise TimelineImportError("EDL import needs the timeline frame rate (--rate)")
+            rate, warnings = edl_rate(path.read_text(encoding="utf-8", errors="replace"), rate)
+            return otio.adapters.read_from_file(str(path), adapter_name=fmt, rate=rate), \
+                rate, warnings
+        if fmt == "fcpx_xml" and path.is_file():
+            ntsc = _fcpx_from_ntsc(path.read_text(encoding="utf-8"))
+            if ntsc is not None:
+                result = otio.adapters.read_from_string(ntsc, adapter_name=fmt)
+                _rerate(result, 1000 / 1001)
+                return result, rate, warnings
+        return otio.adapters.read_from_file(str(path), adapter_name=fmt), rate, warnings
+    except TimelineImportError:
+        raise
+    except Exception as exc:
+        raise TimelineImportError(f"could not read {path.name} as {fmt}: {exc}") from exc
+
+
 def read_timeline(
     path: Path, *, rate: float | None = None, sequence: str | None = None
 ) -> RawTimeline:
@@ -140,16 +248,7 @@ def read_timeline(
         raise TimelineImportError("opentimelineio is not installed") from exc
 
     fmt = detect_format(path)
-    warnings: list[str] = []
-    kwargs = {}
-    if fmt == "cmx_3600":
-        if rate is None:
-            raise TimelineImportError("EDL import needs the timeline frame rate (--rate)")
-        kwargs["rate"] = rate
-    try:
-        result = otio.adapters.read_from_file(str(path), adapter_name=fmt, **kwargs)
-    except Exception as exc:
-        raise TimelineImportError(f"could not read {path.name} as {fmt}: {exc}") from exc
+    result, rate, warnings = load_otio(path, fmt, rate)
 
     if isinstance(result, otio.schema.Timeline):
         timelines = [result]

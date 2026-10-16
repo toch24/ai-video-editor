@@ -8,13 +8,22 @@ and mtime) are not re-probed or re-hashed. Source media is never copied or trans
 from __future__ import annotations
 
 import hashlib
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ai_video_editor.domain.common import StageResult, StageStatus, new_id, utcnow
-from ai_video_editor.domain.models import AssetStatus, MediaAsset, MediaRole, Project
+from ai_video_editor.domain.models import (
+    AssetStatus,
+    AudioFeatures,
+    MediaAsset,
+    MediaRole,
+    Project,
+    Shot,
+    Transcript,
+)
 from ai_video_editor.errors import MediaError, ToolMissingError
 from ai_video_editor.media.ffmpeg import FFmpeg, parse_rate
 from ai_video_editor.workspace import Workspace, is_within, normalize_path
@@ -148,6 +157,17 @@ def iter_media_files(folder: Path, recursive: bool) -> tuple[list[Path], list[Pa
     return media, other
 
 
+def drop_derived(ws: Workspace, asset_id: str) -> None:
+    """Delete everything analysis derived from an asset's old content (rows and caches)."""
+    for model in (Shot, Transcript, AudioFeatures):
+        ws.repo.delete_where(model, media_asset_id=asset_id)
+    cache = ws.settings.cache_dir
+    shutil.rmtree(cache / "frames" / asset_id, ignore_errors=True)
+    for kind, name in (("visual", f"{asset_id}.npz"), ("embeddings", f"{asset_id}.npy"),
+                       ("audio", f"{asset_id}.npy")):
+        (cache / kind / name).unlink(missing_ok=True)
+
+
 def ingest_path(
     ws: Workspace,
     project: Project,
@@ -175,6 +195,7 @@ def ingest_path(
         project.updated_at = utcnow()
         ws.repo.save(project)
         report.warnings.append(f"added media root {folder}")
+        roots = [Path(r) for r in project.media_roots]
 
     if target.is_dir():
         files, others = iter_media_files(target, recursive)
@@ -186,15 +207,22 @@ def ingest_path(
 
     existing = {a.path: a for a in ws.repo.list(MediaAsset, project_id=project.id)}
     touched: list[MediaAsset] = []
+    reset_ids: list[str] = []
     for path in files:
         key = str(path)
         stat = path.stat()
         asset = existing.get(key)
+        # A link listed under the root can point anywhere; analysis refuses such files, so
+        # catalogue them as unreadable instead of reading (probing, hashing) them.
+        confined = is_within(path, roots)
         if (
-            asset is not None
+            confined
+            and asset is not None
             and asset.size_bytes == stat.st_size
             and asset.mtime == stat.st_mtime
             and asset.stage_complete("probe")
+            # A file that came back (or was repaired) must be re-evaluated, not left flagged.
+            and asset.status not in (AssetStatus.MISSING, AssetStatus.UNREADABLE)
             and (role is None or asset.role == role)
         ):
             report.unchanged.append(key)
@@ -212,8 +240,15 @@ def ingest_path(
                 mtime=stat.st_mtime,
             )
         else:
-            # The file changed: earlier analysis no longer describes it.
-            asset.analysis = {}
+            changed = (
+                asset.size_bytes != stat.st_size or asset.mtime != stat.st_mtime
+                or (role is not None and asset.role != role)
+            )
+            if changed:
+                # The file changed: earlier analysis (and its rows) no longer describe it.
+                # A file that merely came back unchanged keeps its analysis.
+                asset.analysis = {}
+                reset_ids.append(asset.id)
             asset.size_bytes = stat.st_size
             asset.mtime = stat.st_mtime
             if role is not None:
@@ -222,6 +257,10 @@ def ingest_path(
         asset.error_details = None
         asset.duplicate_of = None
         try:
+            if not confined:
+                raise MediaError(
+                    f"symlink points outside the media roots: {normalize_path(path)}"
+                )
             apply_probe(asset, ff.probe(path))
             if not asset.has_video and not asset.has_audio:
                 raise MediaError("no audio or video streams")
@@ -259,6 +298,8 @@ def ingest_path(
             report.missing.append(path_str)
 
     with ws.repo.transaction():
+        for asset_id in reset_ids:
+            drop_derived(ws, asset_id)
         ws.repo.save_many(touched)
         report.duplicates = mark_duplicates(ws, project.id)
     return report

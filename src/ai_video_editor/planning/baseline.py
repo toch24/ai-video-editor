@@ -16,14 +16,24 @@ plan, and the "generic baseline" in evaluations when run without a profile.
 
 from __future__ import annotations
 
+import bisect
+import dataclasses
 import itertools
 import math
+from collections.abc import Callable
 
 import numpy as np
 
 from ai_video_editor.domain.plan import EditPlan, PlanTransition, Track
 from ai_video_editor.domain.profile import EditDriver, Ordering
-from ai_video_editor.planning.compiler import Placement, compile_plan, planner_info, program_length
+from ai_video_editor.media.images import hamming
+from ai_video_editor.planning.compiler import (
+    Placement,
+    compile_plan,
+    planner_info,
+    program_length,
+    v1_layout,
+)
 from ai_video_editor.planning.context import PlanningContext, log_quantile_sequence
 from ai_video_editor.retrieval.candidates import Candidate, near_duplicate
 from ai_video_editor.retrieval.text import BM25, tokenize
@@ -36,27 +46,38 @@ def plan_baseline(ctx: PlanningContext) -> EditPlan:
     warnings: list[str] = []
     if ctx.ordering == Ordering.SCRIPT:
         placements = script_assembly(ctx, warnings)
+        apply_transitions(ctx, placements)
         speechy = True
     elif ctx.driver in (EditDriver.SPEECH, EditDriver.MIXED) and any(
             c.kind == "speech" for c in ctx.ranked):
-        placements = speech_backbone(ctx, warnings)
+        placements = _fill_to_target(
+            ctx, warnings, lambda budget, w: speech_backbone(ctx, w, budget))
         speechy = True
     else:
         music_cut = ctx.driver == EditDriver.MUSIC and bool(ctx.music)
-        placements = picture_sequence(ctx, ctx.target, warnings, on_beat=music_cut,
-                                      mute_source=music_cut)
+        placements = _fill_to_target(
+            ctx, warnings, lambda budget, w: picture_sequence(
+                ctx, budget, w, on_beat=music_cut, mute_source=music_cut))
         speechy = False
     if speechy:
+        # After transitions: covers are placed against the final, crossfaded V1 timing.
         placements += cutaways(ctx, placements)
-    apply_transitions(ctx, placements)
     program = program_length(placements)
     placements += music_bed(ctx, program, warnings, under_speech=speechy)
     target = ctx.target
     if program < ctx.target - ctx.tolerance:
-        warnings.append(
-            f"only {program:.1f}s of usable material for a {ctx.target:.1f}s target; "
-            f"target reduced to {program:.1f}s"
-        )
+        available = _usable_material(ctx, speechy)
+        if available < ctx.target - ctx.tolerance:
+            warnings.append(
+                f"only {available:.1f}s of usable material for a {ctx.target:.1f}s target; "
+                f"target reduced to {program:.1f}s"
+            )
+        else:
+            warnings.append(
+                f"whole sentences and shots from {available:.1f}s of material came to "
+                f"{program:.1f}s, not the {ctx.target:.1f}s target; "
+                f"target reduced to {program:.1f}s"
+            )
         target = program
     elif program > ctx.target + ctx.tolerance:
         warnings.append(f"assembly is {program:.1f}s, longer than the {ctx.target:.1f}s target")
@@ -64,6 +85,47 @@ def plan_baseline(ctx: PlanningContext) -> EditPlan:
             target = program
     return compile_plan(ctx, placements, planner_info(ctx, PLANNER_NAME, PLANNER_VERSION),
                         target=target, warnings=warnings)
+
+
+def _fill_to_target(ctx: PlanningContext, warnings: list[str],
+                    build: Callable[[float, list[str]], list[Placement]]) -> list[Placement]:
+    """Build V1 for a budget, add the creator's transitions, and rebuild with a larger
+    budget when crossfade overlaps still leave the program short of the target."""
+    budget = ctx.target
+    base = len(ctx.notes)  # builders may add notes; keep only the chosen attempt's
+    best: tuple[float, list[Placement], list[str], list[str]] | None = None
+    for _ in range(3):
+        attempt_warnings: list[str] = []
+        del ctx.notes[base:]
+        placements = build(budget, attempt_warnings)
+        apply_transitions(ctx, placements)
+        _extend_into_handles(ctx, placements)
+        program = program_length(placements)
+        miss = abs(program - ctx.target)
+        if ctx.request.strict_duration and program > ctx.target + ctx.tolerance:
+            miss += 1e6  # a strict plan must never run long
+        if best is None or miss < best[0]:
+            best = (miss, placements, attempt_warnings, ctx.notes[base:])
+        short = ctx.target - program
+        assembled = sum(p.duration for p in placements if p.track == Track.V1)
+        if short <= 0.5 * ctx.tolerance or assembled < budget - ctx.tolerance:
+            break  # on target, or the material itself ran out
+        budget += short
+    assert best is not None
+    ctx.notes[base:] = best[3]
+    warnings += best[2]
+    return best[1]
+
+
+def _usable_material(ctx: PlanningContext, speechy: bool) -> float:
+    """Upper bound on what the planner could have assembled, for honest warnings."""
+    if speechy:
+        pad = max(0.0, ctx.pad_pre) + max(0.0, ctx.pad_post)
+        speech = [c.duration + pad for c in ctx.ranked if c.kind == "speech"]
+        if speech:
+            return sum(speech)
+    visual = [c.duration for c in ctx.ranked if c.kind == "visual"]
+    return sum(visual) if visual else sum(c.duration for c in ctx.ranked)
 
 
 # ---------------------------------------------------------------------- speech
@@ -86,8 +148,11 @@ def _sections(units: list[Candidate], n: int) -> list[list[Candidate]]:
 
 
 def select_speech_units(ctx: PlanningContext, units: list[Candidate], budget: float
-                        ) -> list[tuple[Candidate, float, float]]:
-    """Choose (unit, start, end) ranges, never cutting inside a sentence."""
+                        ) -> tuple[list[tuple[Candidate, float, float]], float]:
+    """Choose (unit, start, end) ranges, never cutting inside a sentence.
+
+    Returns the ranges and the share of the creator's speech padding to keep.
+    """
     pad = max(0.0, ctx.pad_pre) + max(0.0, ctx.pad_post)
     total = sum(c.duration + pad for c in units)
     chosen: list[tuple[Candidate, float, float]] = []
@@ -95,7 +160,7 @@ def select_speech_units(ctx: PlanningContext, units: list[Candidate], budget: fl
         for c in sorted(units, key=lambda c: -c.score):
             if not any(near_duplicate(c, o) for o, _, _ in chosen):
                 chosen.append((c, c.source_start, c.source_end))
-        return chosen
+        return chosen, 1.0
     n_sections = int(np.clip(round(budget / 40.0), 1, 12))
     sections = _sections(units, n_sections)
     weights = [sum(c.score * c.duration for c in g) for g in sections]
@@ -128,7 +193,70 @@ def select_speech_units(ctx: PlanningContext, units: list[Candidate], budget: fl
         if used + c.duration + pad <= budget + ctx.tolerance:
             chosen.append((c, c.source_start, c.source_end))
             used += c.duration + pad
-    return chosen
+    return _fit_speech(ctx, chosen, units, budget, pad)
+
+
+# Keep at least this share of the creator's lead-in/tail when tightening to fit, so the
+# first and last words of a sentence are never clipped.
+MIN_PAD_SCALE = 0.5
+
+
+def _fit_speech(ctx: PlanningContext, chosen: list[tuple[Candidate, float, float]],
+                units: list[Candidate], budget: float, pad: float
+                ) -> tuple[list[tuple[Candidate, float, float]], float]:
+    """Land whole-sentence ranges within ±tolerance of ``budget``.
+
+    Section-by-section selection can overshoot or stop short of the budget by most of a
+    unit. Like an editor, drop or sentence-trim the weakest units when long, add the
+    best unused ones when short, and tighten speech padding to close the last gap.
+    """
+    lo, hi = budget - ctx.tolerance, budget + ctx.tolerance
+
+    def raw(rs: list[tuple[Candidate, float, float]]) -> float:
+        return sum(e - s for _, s, e in rs)
+
+    def tight(rs: list[tuple[Candidate, float, float]]) -> float:
+        return raw(rs) + len(rs) * pad * MIN_PAD_SCALE
+
+    def fits(rs: list[tuple[Candidate, float, float]]) -> bool:
+        full = raw(rs) + len(rs) * pad
+        return lo <= full <= hi or (full > hi and tight(rs) <= hi)
+
+    chosen = list(chosen)
+    while len(chosen) > 1 and tight(chosen) > hi:
+        over = tight(chosen) - budget
+        weakest = sorted(chosen, key=lambda r: r[0].score)
+        options: list[list[tuple[Candidate, float, float]]] = []
+        for r in weakest:  # trim a long unit to whole sentences first: no line is lost
+            c, s, e = r
+            if len(c.sentences) > 1:
+                ts, te = ctx.pool.sentence_trim(c, e - s - over)
+                if te - ts < e - s:
+                    options.append([x if x is not r else (c, ts, te) for x in chosen])
+        options += [[x for x in chosen if x is not r] for r in weakest]
+        chosen = next((o for o in options if fits(o)), options[-len(weakest)])
+    if raw(chosen) + len(chosen) * pad < lo:
+        ids = {c.id for c, _, _ in chosen}
+        for c in sorted(units, key=lambda c: -c.score):
+            if raw(chosen) + len(chosen) * pad >= lo:
+                break
+            if c.id in ids or any(near_duplicate(c, o) for o, _, _ in chosen):
+                continue
+            room = hi - tight(chosen) - pad * MIN_PAD_SCALE
+            start, end = c.source_start, c.source_end
+            if end - start > room and len(c.sentences) > 1:
+                start, end = ctx.pool.sentence_trim(c, room)
+            if end - start <= room + 1e-9:
+                chosen.append((c, start, end))
+                ids.add(c.id)
+    full = raw(chosen) + len(chosen) * pad
+    if full <= hi or not chosen or pad <= 0:
+        return chosen, 1.0
+    # Tighten padding to land inside the tolerance with a margin, not on its edge.
+    want = max(budget + 0.5 * ctx.tolerance, tight(chosen))
+    scale = float(np.clip((want - raw(chosen)) / (len(chosen) * pad), MIN_PAD_SCALE, 1.0))
+    ctx.notes.append(f"speech: padding tightened to {scale:.0%} to fit the target")
+    return chosen, scale
 
 
 def _speech_placements(ctx: PlanningContext, ranges: list[tuple[Candidate, float, float]],
@@ -155,7 +283,9 @@ def _speech_placements(ctx: PlanningContext, ranges: list[tuple[Candidate, float
     return out
 
 
-def speech_backbone(ctx: PlanningContext, warnings: list[str]) -> list[Placement]:
+def speech_backbone(ctx: PlanningContext, warnings: list[str], budget: float | None = None
+                    ) -> list[Placement]:
+    budget = ctx.target if budget is None else budget
     speech = [c for c in ctx.ranked if c.kind == "speech"]
     intro_len = 0.0
     # Only open with a picture/music intro when the creator's own edits do so.
@@ -164,9 +294,9 @@ def speech_backbone(ctx: PlanningContext, warnings: list[str]) -> list[Placement
         and intro_ratio.value < 0.3
     if wants_intro and any(c.kind == "visual" for c in ctx.ranked):
         intro_len = float(np.clip(0.1 * ctx.target, 3.0, 15.0))
-    ranges = select_speech_units(ctx, speech, ctx.target - intro_len)
+    ranges, pad_scale = select_speech_units(ctx, speech, budget - intro_len)
     ranges.sort(key=lambda r: r[0].order_key)
-    body = _speech_placements(ctx, ranges)
+    body = _speech_placements(ctx, ranges, pad_scale=pad_scale)
     if intro_len:
         intro = picture_sequence(ctx, intro_len, warnings, exclude={c.id for c, _, _ in ranges},
                                  label="intro", on_beat=bool(ctx.music),
@@ -254,9 +384,12 @@ def _slot_lengths(ctx: PlanningContext, duration: float, start_offset: float, *,
                 if period:
                     length = max(1, round(ctx.beats_per_shot.quantile(qs[i]))) * period
             target = t + length
-            candidates = [b for b in beats if b >= t + ctx.min_shot - 1e-6]
-            if candidates:
-                snapped = min(candidates, key=lambda b: abs(b - target))
+            first = bisect.bisect_left(beats, t + ctx.min_shot - 1e-6)
+            if first < len(beats):
+                # Nearest allowed beat to ``target``: one of the two around it.
+                k = max(first, bisect.bisect_left(beats, target))
+                near = beats[max(first, k - 1):k + 1]
+                snapped = min(near, key=lambda b: abs(b - target))
                 length = snapped - t
         if t + length > end - ctx.min_shot:  # don't leave a sliver at the end
             length = end - t
@@ -267,10 +400,105 @@ def _slot_lengths(ctx: PlanningContext, duration: float, start_offset: float, *,
 
 
 def _local_period(beats: list[float], t: float) -> float | None:
-    after = [b for b in beats if b >= t][:5]
+    k = bisect.bisect_left(beats, t)
+    after = beats[k:k + 5]
     if len(after) < 2:
         return None
     return float(np.median(np.diff(after)))
+
+
+class _Dedup:
+    """Incremental near-duplicate filter over a fixed list of candidates.
+
+    Each pick marks its near-duplicates once (vectorised version of ``near_duplicate``),
+    so choosing from thousands of shots costs O(pool) per pick instead of comparing every
+    candidate with every earlier pick for every slot.
+    """
+
+    def __init__(self, pool: list[Candidate]):
+        self.pool = pool
+        n = len(pool)
+        self.blocked = np.zeros(n, dtype=bool)
+        self.asset = np.array([c.media_asset_id for c in pool], dtype=object)
+        self.start = np.array([c.source_start for c in pool], dtype=float)
+        self.end = np.array([c.source_end for c in pool], dtype=float)
+        self.speech = np.array([c.kind == "speech" for c in pool], dtype=bool)
+        self.has_hash = np.array([bool(c.dhash) for c in pool], dtype=bool)
+        # 64-bit hashes compare vectorised; any other size falls back to ``hamming``.
+        self.wide = any(c.dhash and len(c.dhash) > 16 for c in pool)
+        self.hash = np.array([int(c.dhash, 16) if c.dhash and not self.wide else 0
+                              for c in pool], dtype=np.uint64)
+        self.emb_idx = np.array([i for i, c in enumerate(pool) if c.embedding is not None],
+                                dtype=int)
+        self.emb = np.stack([pool[i].embedding for i in self.emb_idx]) \
+            if self.emb_idx.size else None
+        self._tokens: dict[int, set[str]] = {}
+
+    def _jaccard(self, i: int, tokens: set[str]) -> float:
+        other = self._tokens.get(i)
+        if other is None:
+            other = self._tokens[i] = set(tokenize(self.pool[i].text))
+        return len(tokens & other) / len(tokens | other) if tokens and other else 0.0
+
+    def pick(self, index: int) -> None:
+        """Block ``pool[index]`` and every near-duplicate of it."""
+        c = self.pool[index]
+        same = self.asset == c.media_asset_id
+        overlap = np.minimum(self.end, c.source_end) - np.maximum(self.start, c.source_start)
+        dup = same & (overlap > 0.5 * np.minimum(self.end - self.start, c.duration))
+        other = ~same
+        # Two speech units from different files are duplicates only as alternate takes.
+        both_speech = other & self.speech if c.kind == "speech" else np.zeros_like(other)
+        visual = other & ~both_speech
+        if c.kind == "speech" and both_speech.any():
+            tokens = set(tokenize(c.text))
+            for i in np.flatnonzero(both_speech & ~self.blocked):
+                if self._jaccard(int(i), tokens) >= 0.7:
+                    dup[i] = True
+        if c.dhash:
+            if self.wide:
+                for i in np.flatnonzero(visual & self.has_hash):
+                    if hamming(c.dhash, self.pool[i].dhash or "") <= 6:
+                        dup[i] = True
+            else:
+                dist = np.bitwise_count(self.hash ^ np.uint64(int(c.dhash, 16)))
+                dup |= visual & self.has_hash & (dist <= 6)
+        if c.embedding is not None and self.emb is not None:
+            close = self.emb @ c.embedding > 0.985
+            dup[self.emb_idx] |= visual[self.emb_idx] & close
+        dup[index] = True
+        self.blocked |= dup
+
+
+def _split_long_takes(pool: list[Candidate], piece: float, gap: float
+                      ) -> tuple[list[Candidate], dict[str, str]]:
+    """Split long visual candidates into ``piece``-second windows ``gap`` seconds apart.
+
+    A long take (action camera, drone, locked-off camera, event recording) is one shot
+    but holds many usable moments; as one candidate it could fill only one slot. The
+    pieces keep the take's score and order, so selection rules apply to them unchanged.
+    Returns the pool and a map from piece id to the original candidate id.
+    """
+    out: list[Candidate] = []
+    parent: dict[str, str] = {}
+    for c in pool:
+        n = int((c.duration + gap) // (piece + gap)) if c.kind == "visual" else 1
+        if n < 2:
+            out.append(c)
+            parent[c.id] = c.id
+            continue
+        size = (c.duration - (n - 1) * gap) / n
+        for k in range(n):
+            s = c.source_start + k * (size + gap)
+            sub = dataclasses.replace(c, id=f"{c.id}~{k}", source_start=s, source_end=s + size,
+                                      order_key=(c.order_key[0], c.order_key[1], s))
+            out.append(sub)
+            parent[sub.id] = c.id
+    return out, parent
+
+
+def _take_piece_length(ctx: PlanningContext, longest_slot: float) -> float:
+    return 1.5 * max(longest_slot, 2 * ctx.min_shot)
 
 
 def picture_sequence(ctx: PlanningContext, duration: float, warnings: list[str], *,
@@ -286,10 +514,17 @@ def picture_sequence(ctx: PlanningContext, duration: float, warnings: list[str],
         warnings.append("no footage candidates available")
         return []
     slots = _slot_lengths(ctx, duration, 0.0, on_beat=on_beat)
+    p90 = ctx.shot_dist.quantile(0.9)
+    if ctx.max_shot:
+        p90 = min(p90, ctx.max_shot)
+    pool, parent = _split_long_takes(pool, _take_piece_length(ctx, p90), max(1.0, ctx.min_shot))
+    index_of = {c.id: i for i, c in enumerate(pool)}  # pool keeps ranked (score) order
+    dedup = _Dedup(pool)
+    uses: dict[str, int] = {}
     ordered_mode = ctx.ordering in (Ordering.CHRONOLOGICAL, Ordering.SOURCE, Ordering.SCRIPT)
     ordered = sorted(pool, key=lambda c: c.order_key)
     rank_of = {c.id: i for i, c in enumerate(ordered)}
-    used: list[Candidate] = []
+    active = list(range(len(pool)))  # unblocked pool indices, best score first
     last_index = -1
     out: list[Placement] = []
     t = 0.0
@@ -302,11 +537,10 @@ def picture_sequence(ctx: PlanningContext, duration: float, warnings: list[str],
         position = t / duration
         expected = position * len(ordered)
         window = max(2.0, len(ordered) / max(len(slots), 1))
+        shortest = min(slot, ctx.min_shot)
 
-        def eligible(c: Candidate, slot: float = slot) -> bool:
-            if any(c.id == u.id or near_duplicate(c, u) for u in used):
-                return False
-            return c.duration >= min(slot, ctx.min_shot)
+        def eligible(c: Candidate, shortest: float = shortest) -> bool:
+            return not dedup.blocked[index_of[c.id]] and c.duration >= shortest
 
         choice = None
         if ordered_mode:
@@ -315,35 +549,68 @@ def picture_sequence(ctx: PlanningContext, duration: float, warnings: list[str],
             still_needed = max(0, math.ceil((duration - t - slot) / max(ctx.shot_dist.median,
                                                                         ctx.min_shot)))
             max_rank = max(last_index + 1, len(ordered) - 1 - still_needed)
-            later = [c for c in ordered[last_index + 1:] if eligible(c)]
-            nearby = [c for c in later
-                      if abs(rank_of[c.id] - expected) <= window and rank_of[c.id] <= max_rank]
+            hi = min(expected + window, max_rank)
+            first: list[Candidate] = []  # the first few eligible later shots (fallback)
+            nearby: list[Candidate] = []
+            r = last_index + 1
+            while r < len(ordered):
+                if r > hi and (len(first) >= 3 or (first and r > max_rank)):
+                    break
+                if len(first) >= 3 and r < expected - window:
+                    r = max(r + 1, math.ceil(expected - window))  # skip to the window
+                    continue
+                c = ordered[r]
+                if eligible(c):
+                    if len(first) < 3:
+                        first.append(c)
+                    if abs(r - expected) <= window and r <= max_rank:
+                        nearby.append(c)
+                r += 1
             if not nearby:
-                nearby = [c for c in later if rank_of[c.id] <= max_rank][:3] or later[:1]
+                nearby = [c for c in first if rank_of[c.id] <= max_rank] or first[:1]
             if nearby:
                 fits = [c for c in nearby if c.duration >= slot]
                 choice = max(fits or nearby, key=lambda c: c.score)
         else:
-            fits = [c for c in pool if eligible(c) and c.duration >= slot]
-            rest = [c for c in pool if eligible(c)]
-            choice = max(fits or rest, key=lambda c: c.score) if (fits or rest) else None
+            # Best score first; among pieces of long takes prefer a take used least, so
+            # one strong take does not fill the sequence on its own.
+            best_fit: tuple[int, Candidate] | None = None
+            best_any: tuple[int, Candidate] | None = None
+            for k in active:
+                c = pool[k]
+                if not eligible(c):
+                    continue
+                u = uses.get(parent[c.id], 0)
+                if best_any is None or u < best_any[0]:
+                    best_any = (u, c)
+                if c.duration >= slot and (best_fit is None or u < best_fit[0]):
+                    best_fit = (u, c)
+                    if u == 0:
+                        break
+            pick = best_fit or best_any
+            choice = pick[1] if pick else None
         if choice is None:
             break
         length = slot
         if choice.duration < length:
             length = choice.duration
             if beats:
-                fitting = [b - t for b in beats if ctx.min_shot <= b - t <= choice.duration]
-                if fitting:
-                    length = max(fitting)
+                lo_b = bisect.bisect_left(beats, t + ctx.min_shot)
+                hi_b = bisect.bisect_right(beats, t + choice.duration)
+                if hi_b > lo_b:
+                    length = beats[hi_b - 1] - t
         start, end = ctx.pool.best_window(choice, length, ctx.offset_prior)
-        used.append(choice)
+        dedup.pick(index_of[choice.id])
+        active = [k for k in active if not dedup.blocked[k]]
+        source_id = parent[choice.id]
+        uses[source_id] = uses.get(source_id, 0) + 1
         last_index = max(last_index, rank_of[choice.id])
-        beat_note = " (cut on beat)" if beats and any(abs(b - (t + length)) < 0.02
-                                                      for b in beats) else ""
+        k = bisect.bisect_left(beats, t + length - 0.02)
+        beat_note = " (cut on beat)" if k < len(beats) and abs(beats[k] - (t + length)) < 0.02 \
+            else ""
         out.append(Placement(
             media_asset_id=choice.media_asset_id, source_start=start, source_end=end,
-            candidate_id=choice.id, shot_id=choice.shot_id,
+            candidate_id=source_id, shot_id=choice.shot_id,
             use_source_audio=not mute_source,
             rationale=f"{label}: {choice.filename} {length:.2f}s slot{beat_note} — "
                       f"{choice.explanation}",
@@ -359,18 +626,22 @@ def picture_sequence(ctx: PlanningContext, duration: float, warnings: list[str],
 
 
 def cutaways(ctx: PlanningContext, placements: list[Placement]) -> list[Placement]:
-    """B-roll over speech: cover jump cuts and add cutaways at the creator's rate."""
-    v1 = [p for p in placements if p.track == Track.V1]
-    program = sum(p.duration for p in v1)
+    """B-roll over speech: cover jump cuts and add cutaways at the creator's rate.
+
+    Positions come from the compiled V1 layout (crossfade overlaps included), so call
+    this after transitions are set.
+    """
+    layout = v1_layout(placements)
+    v1 = [p for p, _, _ in layout]
+    program = program_length(placements)
     count = int(round(ctx.overlays_per_minute * program / 60.0))
-    broll = [c for c in ctx.ranked if c.kind == "visual"
-             and all(c.id != p.candidate_id for p in v1)]
+    on_v1 = {p.candidate_id for p in v1}
+    broll = [c for c in ctx.ranked if c.kind == "visual" and c.id not in on_v1]
     if count <= 0 or not broll or program < 4.0:
         return []
-    bounds, t = [], 0.0
-    for a, b in itertools.pairwise(v1):
-        t += a.duration
-        bounds.append((t, a, b))
+    broll, parent = _split_long_takes(
+        broll, _take_piece_length(ctx, min(6.0, ctx.overlay_dist.quantile(0.9))), 1.0)
+    bounds = [(start_b, a, b) for (a, _, _), (b, start_b, _) in itertools.pairwise(layout)]
     jumps: list[tuple[float, Placement | None]] = [
         (t, b) for t, a, b in bounds if a.media_asset_id == b.media_asset_id
     ] if ctx.cover_jump_cuts else []
@@ -382,34 +653,34 @@ def cutaways(ctx: PlanningContext, placements: list[Placement]) -> list[Placemen
     texts = [f"{c.text} {c.description}" for c in broll]
     index = BM25(texts) if texts else None
     qs = log_quantile_sequence(len(points), ctx.request.seed + 7)
+    dedup = _Dedup(broll)
+    base = np.array([0.6 * c.score for c in broll])
+    too_short = np.array([c.duration < 1.0 for c in broll], dtype=bool)
     out: list[Placement] = []
     taken: list[tuple[float, float]] = []
-    used: list[Candidate] = []
     for (t, near), q in zip(points, qs, strict=False):
         length = float(np.clip(ctx.overlay_dist.quantile(q), 1.0, 6.0))
         start = float(np.clip(t - 0.4 * length, 0.5, max(0.5, program - length - 0.5)))
         end = start + length
         if any(start < b + 0.5 and end > a - 0.5 for a, b in taken):
             continue
-        spoken = _speech_at(ctx, v1, t)
-        relevance = index.normalized_scores(spoken) if index and spoken else [0.0] * len(broll)
-        best, best_score = None, -math.inf
-        for c, rel in zip(broll, relevance, strict=True):
-            if any(c.id == u.id or near_duplicate(c, u) for u in used) or c.duration < 1.0:
-                continue
-            score = 0.6 * c.score + 0.4 * rel
-            if score > best_score:
-                best, best_score = c, score
-        if best is None:
+        spoken = _speech_at(ctx, layout, t)
+        score = base.copy()
+        if index and spoken:
+            score += 0.4 * np.asarray(index.normalized_scores(spoken), dtype=float)
+        score[dedup.blocked | too_short] = -math.inf
+        k = int(np.argmax(score))
+        if not math.isfinite(score[k]):
             break
+        best = broll[k]
         length = min(length, best.duration)
         s, e = ctx.pool.best_window(best, length, ctx.offset_prior)
-        used.append(best)
+        dedup.pick(k)
         taken.append((start, start + length))
         why = "covers a jump cut" if near is not None and ctx.cover_jump_cuts else "cutaway"
         out.append(Placement(
             media_asset_id=best.media_asset_id, source_start=s, source_end=e, track=Track.V2,
-            timeline_start=start, candidate_id=best.id, shot_id=best.shot_id,
+            timeline_start=start, candidate_id=parent[best.id], shot_id=best.shot_id,
             use_source_audio=False,
             rationale=f"{why}: {best.filename} — {best.explanation}",
             evidence=best.evidence, score=best.score,
@@ -417,18 +688,48 @@ def cutaways(ctx: PlanningContext, placements: list[Placement]) -> list[Placemen
     return out
 
 
-def _speech_at(ctx: PlanningContext, v1: list[Placement], t: float) -> str:
+def _speech_at(ctx: PlanningContext, layout: list[tuple[Placement, float, PlanTransition]],
+               t: float) -> str:
     """Transcript text of the primary clip playing around program time ``t``."""
-    acc = 0.0
-    for p in v1:
-        if acc <= t < acc + p.duration + 1e-6:
+    for p, start, _ in layout:
+        if start <= t < start + p.duration + 1e-6:
             cand = ctx.pool.by_id.get(p.candidate_id or "")
             return cand.text if cand else ""
-        acc += p.duration
     return ""
 
 
 # ---------------------------------------------------------------------- transitions, music
+
+
+def _extend_into_handles(ctx: PlanningContext, placements: list[Placement]) -> None:
+    """Give crossfaded picture clips the overlap back from their own shot.
+
+    A crossfade starts the incoming clip early by its overlap, which shortens the program
+    and moves every later cut. Starting that clip earlier in its source by the same
+    amount (or ending it later when the shot has no room before) keeps the program
+    length and every planned cut point, e.g. cuts on the beat. Speech clips are left
+    alone: extending them could pull in neighbouring words.
+    """
+    v1 = [p for p in placements if p.track == Track.V1]
+    given: dict[int, float] = {}
+    for _ in range(2):  # an overlap capped by a short clip grows once the clip grows
+        for p, _, trans in v1_layout(v1):
+            if trans.type != "crossfade":
+                continue
+            need = trans.duration_seconds - given.get(id(p), 0.0)
+            cand = ctx.pool.by_id.get(p.candidate_id or "")
+            if need <= 1e-6 or cand is None or cand.kind != "visual":
+                continue
+            others = [q for q in v1 if q is not p and q.media_asset_id == p.media_asset_id]
+            floor = max([cand.source_start] + [q.source_end for q in others
+                                               if q.source_end <= p.source_start + 1e-6])
+            ceiling = min([cand.source_end] + [q.source_start for q in others
+                                               if q.source_start >= p.source_end - 1e-6])
+            head = min(need * p.speed, max(0.0, p.source_start - floor))
+            tail = min(need * p.speed - head, max(0.0, ceiling - p.source_end))
+            p.source_start -= head
+            p.source_end += tail
+            given[id(p)] = given.get(id(p), 0.0) + (head + tail) / p.speed
 
 
 def apply_transitions(ctx: PlanningContext, placements: list[Placement]) -> None:

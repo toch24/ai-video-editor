@@ -69,9 +69,22 @@ class Workspace:
         return ensure_within(path, project.media_roots, what="media path")
 
     def ensure_output_path(self, path: str | Path) -> Path:
-        return ensure_within(
-            path, [self.settings.outputs_dir, self.settings.data_dir], what="output path"
-        )
+        """Confine a user-chosen output file to the outputs directory.
+
+        The directory itself (or any existing directory) is refused: derived files such as
+        ``<name>.srt`` and ``<name>.part.mp4`` are written next to the output and would land
+        outside the root. The catalog and caches are refused even if they sit inside
+        ``outputs_dir``, so a render can never replace the live database.
+        """
+        out = ensure_within(path, [self.settings.outputs_dir], what="output path")
+        if out == normalize_path(self.settings.outputs_dir) or out.is_dir():
+            raise PathNotAllowedError(f"output path {out} must be a file inside the outputs folder")
+        db = normalize_path(self.settings.db_path)
+        if out.name.startswith(db.name) and out.parent == db.parent:
+            raise PathNotAllowedError(f"output path {out} would overwrite the catalog")
+        if is_within(out, [self.settings.cache_dir]):
+            raise PathNotAllowedError(f"output path {out} is inside the cache folder")
+        return out
 
     # ------------------------------------------------------------------ lookups
 

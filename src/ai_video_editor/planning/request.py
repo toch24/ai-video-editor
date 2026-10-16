@@ -8,7 +8,7 @@ from ai_video_editor.domain.profile import EditDriver, Ordering
 
 
 class PlanRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     project_id: str
     profile_id: str | None = None
@@ -38,3 +38,6 @@ class PlanRequest(BaseModel):
     use_profile: bool = True
     use_examples: bool = True
     use_feedback: bool = True
+    # Feedback recorded on plans of these projects is ignored (rejection penalty and
+    # feedback examples), so a held-out evaluation project cannot leak its own corrections.
+    feedback_exclude_project_ids: list[str] = Field(default_factory=list)

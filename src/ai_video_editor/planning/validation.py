@@ -7,6 +7,8 @@ operations and paths are all checked against the catalog and the project's roots
 from __future__ import annotations
 
 import itertools
+import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -19,6 +21,8 @@ from ai_video_editor.workspace import Workspace, ensure_within
 TIME_EPS = 2e-3
 Report = Callable[[str], None]
 SPEED_RANGE = (0.25, 4.0)
+# Plan ids name output and cache files (renders/<id>_draft.mp4, exports/<id>.otio).
+SAFE_PLAN_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 @dataclass
@@ -35,10 +39,15 @@ def validate_plan(ws: Workspace, plan: EditPlan, *,
                   profile: CreatorProfile | None = None) -> ValidationReport:
     report = ValidationReport()
     err, warn = report.errors.append, report.warnings.append
+    if not SAFE_PLAN_ID.fullmatch(plan.id):
+        err(f"plan id '{plan.id}' may only contain letters, digits, '_' and '-'")
+        return report  # nothing may be written under a path-like id
     project = ws.repo.find(Project, plan.project_id)
     if project is None:
         err(f"project {plan.project_id} does not exist")
         return report
+    if not _check_finite(plan, err):
+        return report  # every later range check would silently pass on NaN
     ids = sorted({c.media_asset_id for c in plan.clips})
     assets = {a.id: a for a in ws.repo.list(MediaAsset, id=ids)}
 
@@ -90,6 +99,32 @@ def validate_plan(ws: Workspace, plan: EditPlan, *,
         if not speech_clips:
             warn("captions requested but no V1 clip carries source audio")
     return report
+
+
+_CLIP_NUMBERS = ("source_start_seconds", "source_end_seconds", "timeline_start_seconds",
+                 "speed", "gain_db", "fade_in_seconds", "fade_out_seconds")
+
+
+def _check_finite(plan: EditPlan, err: Report) -> bool:
+    """Plans built with model_copy/model_construct bypass the schema's NaN/inf guard."""
+    ok = True
+
+    def check(label: str, value: float | None) -> None:
+        nonlocal ok
+        if value is not None and not math.isfinite(value):
+            err(f"{label} must be a finite number (got {value})")
+            ok = False
+
+    check("target duration", plan.target_duration_seconds)
+    check("duration tolerance", plan.duration_tolerance_seconds)
+    check("music duck", plan.music_duck_db)
+    for name in ("fps", "loudness_target_lufs", "fade_in_seconds", "fade_out_seconds"):
+        check(f"output {name}", getattr(plan.output, name))
+    for clip in plan.clips:
+        for name in _CLIP_NUMBERS:
+            check(f"clip {clip.id}: {name}", getattr(clip, name))
+        check(f"clip {clip.id}: transition duration", clip.transition_in.duration_seconds)
+    return ok
 
 
 def _check_asset(asset: MediaAsset, project: Project, track: Track, label: str,

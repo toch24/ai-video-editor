@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ai_video_editor.analysis.audio import analyze_audio
 from ai_video_editor.analysis.segmentation import segment_media
-from ai_video_editor.analysis.transcription import Transcriber, build_transcribers
+from ai_video_editor.analysis.transcription import Transcriber, build_transcribers, find_sidecar
 from ai_video_editor.analysis.visual import analyze_visual
 from ai_video_editor.domain.common import StageResult, StageStatus, utcnow
 from ai_video_editor.domain.models import (
@@ -29,7 +29,7 @@ from ai_video_editor.domain.models import (
     Shot,
     Transcript,
 )
-from ai_video_editor.errors import ProviderError, ToolMissingError
+from ai_video_editor.errors import PathNotAllowedError, ProviderError, ToolMissingError
 from ai_video_editor.workspace import Workspace
 
 STAGES = ("segments", "visual", "transcript", "audio")
@@ -66,11 +66,24 @@ def params_hash(stage: str, ws: Workspace, asset: MediaAsset) -> str:
                    "segments": (asset.analysis.get("segments") or StageResult(
                        status=StageStatus.PENDING)).params_hash}
     elif stage == "transcript":
-        params |= {"transcriber": s.transcriber, "model": s.whisper_model}
+        params |= {"transcriber": s.transcriber, "model": s.whisper_model,
+                   "sidecar": _sidecar_fingerprint(ws, asset)}
     elif stage == "audio":
         params |= {"beats": asset.role in (MediaRole.MUSIC, MediaRole.REFERENCE_RENDER)}
     blob = json.dumps(params, sort_keys=True, default=str).encode()
     return hashlib.sha1(blob).hexdigest()[:12]
+
+
+def _sidecar_fingerprint(ws: Workspace, asset: MediaAsset) -> list[object] | None:
+    """Identity of the subtitle sidecar next to the media, so edits invalidate the transcript."""
+    try:
+        sidecar = find_sidecar(ws.asset_file(asset))
+        if sidecar is None:
+            return None
+        stat = sidecar.stat()
+    except (OSError, PathNotAllowedError):
+        return None
+    return [sidecar.name, stat.st_size, stat.st_mtime_ns]
 
 
 @dataclass
@@ -126,7 +139,15 @@ class AnalysisPipeline:
     def analyze_asset(
         self, asset: MediaAsset, stages: list[str], *, force: bool, report: AnalysisReport
     ) -> None:
-        path = self.ws.asset_file(asset)
+        try:
+            path = self.ws.asset_file(asset)
+        except PathNotAllowedError as exc:
+            # e.g. a symlink retargeted outside the roots: refuse this asset, keep going.
+            asset.status = AssetStatus.UNREADABLE
+            asset.error_details = str(exc)
+            self.ws.repo.save(asset)
+            report.errors.setdefault(asset.filename, {})["path"] = str(exc)
+            return
         if not path.exists():
             asset.status = AssetStatus.MISSING
             asset.error_details = "file no longer exists"

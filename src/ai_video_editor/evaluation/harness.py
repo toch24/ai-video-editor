@@ -1,8 +1,9 @@
 """Leave-one-out evaluation of the planner against the creator's own edits.
 
 For each held-out reference timeline T, a profile is built from every *other* timeline in
-scope, the footage of T's project is planned again under each ablation condition with T's
-program duration and music, and the plan is compared with T (``evaluation.metrics``).
+scope (other edits of T's project are held out with it), the footage of T's project is
+planned again under each ablation condition with T's program duration and music, and
+the plan is compared with T (``evaluation.metrics``).
 
 The numbers say how close a plan came to what the creator actually did with the same
 footage. They are a proxy for style fidelity, not proof of quality, and with few held-out
@@ -81,6 +82,24 @@ def condition_of(switches: dict[str, bool]) -> str:
                          and switches.get("use_feedback", True) == cond.use_feedback))):
             return cond.name
     return "custom"
+
+
+USER_REVISION = "user_revision"
+REVISION_PLANNERS = frozenset({"revision", "nle_reimport"})
+
+
+def plan_condition(plan: EditPlan) -> str:
+    """The condition a stored plan really represents, for labelling ratings.
+
+    The switches alone are not enough: an everyday plan made without any profile has every
+    switch on yet is the generic baseline, and a revision the user corrected by hand
+    inherits its parent's switches but is the user's edit, not the planner's.
+    """
+    if plan.parent_plan_id or plan.planner.name in REVISION_PLANNERS:
+        return USER_REVISION
+    if plan.planner.profile_id is None:
+        return BASELINE
+    return condition_of(plan.planner.conditions)
 
 
 # ------------------------------------------------------------------------- running
@@ -163,8 +182,11 @@ def _corrections_profile(ws: Workspace, base: CreatorProfile, source: CreatorPro
     notes = [f"corrections from profile {source.name} v{source.version} ({source.id}): "
              f"{len(events)} feedback event(s)"]
     if leaked:
+        # Their examples and rejection penalties are excluded (feedback_exclude_project_ids)
+        # but they are still part of the aggregate adjustments copied from ``source``.
         notes.append(f"NOT leave-one-out for corrections: {leaked} feedback event(s) come "
-                     "from plans of the held-out project")
+                     "from plans of the held-out project and shape the inherited "
+                     "adjustments")
     return variant, notes
 
 
@@ -264,19 +286,26 @@ def _evaluate_holdout(
     if problem:
         return fail_all(f"skipped: {problem}")
     tags = list(ctx.project.content_tags) if scope_tags is None else scope_tags
+    # Other edits of the same footage (a short cut of the same trip, say) would point
+    # retrieval at the very shots the held-out edit used, so they are held out too.
+    same_project = sorted({timeline.id, *(t.id for t in ws.repo.list(
+        ReferenceTimeline, project_id=timeline.project_id))})
     try:
         profile = build_profile(ws, f"{EVAL_PROFILE_PREFIX}{run.run_id}:{timeline.id}",
-                                scope_tags=tags, exclude_timeline_ids=[timeline.id],
+                                scope_tags=tags, exclude_timeline_ids=same_project,
                                 persist=True)
     except Exception as exc:  # recorded per holdout so one bad timeline does not stop a run
         return fail_all(f"failed: building the leave-one-out profile: "
                         f"{type(exc).__name__}: {exc}")
-    if timeline.id in profile.source_timeline_ids:  # defensive: never score on training data
+    if set(same_project) & set(profile.source_timeline_ids):  # never score on training data
         raise EditorError(f"leave-one-out violated for {timeline.id}")
     run.profile_ids[timeline.id] = profile.id
     scope = f"tags {', '.join(profile.scope_tags)}" if profile.scope_tags else "unscoped"
     shared = [f"leave-one-out profile {profile.id} ({scope}) from "
-              f"{len(profile.source_timeline_ids)} other timeline(s)"]
+              f"{len(profile.source_timeline_ids)} timeline(s) of other projects"]
+    if len(same_project) > 1:
+        shared.append(f"{len(same_project) - 1} other timeline(s) of the held-out project "
+                      "also excluded from the profile")
     if not profile.source_timeline_ids:
         shared.append("no other reference timelines in scope: profile conditions use "
                       "labelled defaults")
@@ -305,6 +334,9 @@ def _evaluate_holdout(
                 use_profile=cond.use_profile,
                 use_examples=cond.use_examples,
                 use_feedback=cond.use_feedback,
+                # Rejections and feedback examples recorded on plans of the held-out
+                # footage would tell the planner the answer, whatever profile they used.
+                feedback_exclude_project_ids=[timeline.project_id],
             )
             result = make_plan(ws, request, planner=planner, provider=provider, persist=True)
             plan = result.plan

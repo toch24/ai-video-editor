@@ -29,7 +29,9 @@ class Track(StrEnum):
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    # NaN/inf compare False against every range check and serialize as null, which would
+    # make the stored plan unloadable; refuse them at the boundary.
+    model_config = ConfigDict(extra="forbid", validate_assignment=True, allow_inf_nan=False)
 
 
 class PlanTransition(_Strict):

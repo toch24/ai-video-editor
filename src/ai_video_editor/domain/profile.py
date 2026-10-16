@@ -12,7 +12,7 @@ from datetime import datetime
 from enum import StrEnum
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ai_video_editor.domain.common import Provenance, Record, utcnow
 
@@ -186,6 +186,9 @@ class ProfileStatistics(BaseModel):
 
 class ExplicitPreferences(BaseModel):
     """User-entered constraints. These always override measured statistics."""
+
+    # A NaN preference would silently disable every range check downstream.
+    model_config = ConfigDict(allow_inf_nan=False)
 
     target_duration_seconds: float | None = None
     aspect_ratio: str | None = None  # "16:9", "9:16", "1:1", "2.39:1", ...

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,7 @@ from typing import Literal
 from ai_video_editor.domain.models import MediaAsset
 from ai_video_editor.domain.plan import EditPlan, PlanClip, Track
 from ai_video_editor.errors import PlanValidationError, RenderError
+from ai_video_editor.media.timebase import frame_index, frames_between
 from ai_video_editor.planning.service import plan_profile
 from ai_video_editor.planning.validation import validate_plan
 from ai_video_editor.rendering.captions import build_cues, speech_ranges, write_srt
@@ -34,6 +36,12 @@ Quality = Literal["draft", "final"]
 CHUNK_SIZE = 30
 OVERLAYS_PER_PASS = 24
 SAMPLE_RATE = 48000
+# Ranges FFmpeg (or a sane mix) accepts; checked before the first encode so a bad value
+# cannot fail the render at the very last step.
+MAX_DIMENSION = 8192
+FPS_RANGE = (1.0, 240.0)
+LOUDNESS_RANGE = (-70.0, -5.0)  # loudnorm's I
+GAIN_RANGE = (-60.0, 24.0)
 
 
 @dataclass(frozen=True)
@@ -76,7 +84,7 @@ def render_settings(ws: Workspace, plan: EditPlan, quality: Quality) -> RenderSe
 
 def frame_span(start: float, end: float, fps: float) -> int:
     """Frames a clip occupies when both its edges are rounded to the frame grid."""
-    return max(1, round(end * fps) - round(start * fps))
+    return max(1, frames_between(start, end, fps))
 
 
 def atempo_chain(speed: float) -> str:
@@ -102,8 +110,122 @@ def _scale_chain(rs: RenderSettings) -> str:
     return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
 
 
+def _escape(text: str, special: str) -> str:
+    return "".join(f"\\{ch}" if ch in special else ch for ch in text)
+
+
 def _escape_filter_path(path: Path) -> str:
-    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    """A path as an unquoted filter option value.
+
+    FFmpeg unescapes it twice: once when splitting the graph into filters and once when
+    splitting the filter's options. Inside quotes a backslash is literal and ``'`` always
+    ends the quote, so quoting cannot protect an apostrophe; backslash-escape instead.
+    """
+    return _escape(_escape(str(path), "\\':"), "\\'[],;")
+
+
+def _concat_entry(path: Path) -> str:
+    """A ``file`` line for the concat demuxer (quotes close, escape, reopen)."""
+    text = path.as_posix()
+    if "\n" in text or "\r" in text:
+        raise RenderError(f"cannot list a path containing a line break: {text!r}")
+    return "file '" + text.replace("'", "'\\''") + "'\n"
+
+
+def render_limit_errors(plan: EditPlan) -> list[str]:
+    """Plan values FFmpeg would reject (or that make no sense to mix) at render time."""
+    errors: list[str] = []
+
+    def check(label: str, value: float, lo: float, hi: float) -> None:
+        if not (math.isfinite(value) and lo <= value <= hi):
+            errors.append(f"{label} is {value} (must be between {lo:g} and {hi:g})")
+
+    out = plan.output
+    check("output width", out.width, 16, MAX_DIMENSION)
+    check("output height", out.height, 16, MAX_DIMENSION)
+    check("output fps", out.fps, *FPS_RANGE)
+    if out.loudness_target_lufs is not None:
+        check("loudness target (LUFS)", out.loudness_target_lufs, *LOUDNESS_RANGE)
+    check("output fade in", out.fade_in_seconds, 0.0, math.inf)
+    check("output fade out", out.fade_out_seconds, 0.0, math.inf)
+    check("music duck (dB)", plan.music_duck_db, GAIN_RANGE[0], 0.0)
+    for clip in plan.clips:
+        check(f"clip {clip.id}: gain (dB)", clip.gain_db, *GAIN_RANGE)
+        check(f"clip {clip.id}: fade in", clip.fade_in_seconds, 0.0, math.inf)
+        check(f"clip {clip.id}: fade out", clip.fade_out_seconds, 0.0, math.inf)
+    return errors
+
+
+@dataclass(frozen=True)
+class _Piece:
+    """A frame window of one V1 intermediate, placed on the program frame grid."""
+
+    clip: int  # index into the V1 clips
+    clip_frames: int  # frames in the whole intermediate
+    first: int  # first frame used
+    last: int  # one past the last frame used
+    transition: str  # how it joins the previous piece: cut, crossfade or dip_to_black
+    transition_frames: int  # crossfade overlap or dip half-length
+
+    @property
+    def frames(self) -> int:
+        return self.last - self.first
+
+
+def _layout(v1: list[PlanClip], fps: float) -> list[_Piece]:
+    """V1 clips as whole pieces whose transitions come from the plan's own frame grid.
+
+    Clip edges snap to the grid once and every overlap is derived from those snapped
+    edges, so rendered positions equal plan positions instead of drifting a fraction of
+    a frame per crossfade.
+    """
+    pieces: list[_Piece] = []
+    prev_end = 0
+    for i, clip in enumerate(v1):
+        start = frame_index(clip.timeline_start_seconds, fps)
+        frames = frame_span(clip.timeline_start_seconds, clip.timeline_end_seconds, fps)
+        trans, k = clip.transition_in.type, 0
+        if i == 0:
+            trans = "cut"
+        elif trans == "crossfade":
+            room = min(frames, pieces[-1].frames) - 1
+            k = max(1, min(prev_end - start, room))
+        elif trans == "dip_to_black":
+            room = min(frames, pieces[-1].frames)
+            k = max(1, min(frame_index(clip.transition_in.duration_seconds / 2, fps), room))
+        pieces.append(_Piece(i, frames, 0, frames, trans, k))
+        prev_end = start + frames
+    return pieces
+
+
+def _split_chunks(pieces: list[_Piece], size: int) -> list[list[_Piece]]:
+    """Chunks of at most ``size`` clips (plus one carried tail), split at any transition.
+
+    A chunk that ends at a crossfade or a dip stops where the transition begins; the next
+    chunk opens with the tail of that clip, so the transition renders whole inside it.
+    """
+    chunks: list[list[_Piece]] = [[]]
+    for piece in pieces:
+        chunk = chunks[-1]
+        if len(chunk) >= size:
+            prev = chunk[-1]
+            carry = 0 if piece.transition == "cut" else piece.transition_frames
+            # The kept head must still hold the previous clip's own incoming transition.
+            head_needs = (0 if len(chunk) == 1 or prev.transition == "cut"
+                          else prev.transition_frames)
+            if prev.frames - carry > head_needs:
+                if carry:
+                    chunk[-1] = _replace_window(prev, prev.first, prev.last - carry)
+                    chunks.append([_replace_window(prev, prev.last - carry, prev.last, "cut")])
+                else:
+                    chunks.append([])
+        chunks[-1].append(piece)
+    return chunks
+
+
+def _replace_window(p: _Piece, first: int, last: int, transition: str | None = None) -> _Piece:
+    return _Piece(p.clip, p.clip_frames, first, last, transition or p.transition,
+                  p.transition_frames)
 
 
 class Renderer:
@@ -119,6 +241,9 @@ class Renderer:
         report = validate_plan(self.ws, plan, profile=plan_profile(self.ws, plan))
         if not report.ok:
             raise PlanValidationError("refusing to render an invalid plan", report.errors)
+        limits = render_limit_errors(plan)
+        if limits:
+            raise PlanValidationError("refusing to render: values FFmpeg cannot use", limits)
         rs = render_settings(self.ws, plan, quality)
         out = output or self.ws.output_path("renders", f"{plan.id}_{quality}.mp4")
         out = self.ws.ensure_output_path(out)
@@ -157,8 +282,11 @@ class Renderer:
             "path": asset.path, "size": asset.size_bytes, "mtime": asset.mtime,
             "hash": asset.content_hash, "start": round(clip.source_start_seconds, 4),
             "speed": clip.speed, "frames": frames, "w": rs.width, "h": rs.height, "fps": rs.fps,
-            "fit": rs.fit, "crf": rs.crf, "preset": rs.preset, "audio": audio and
-            clip.use_source_audio and asset.has_audio, "gain": clip.gain_db, "v": 2,
+            "fit": rs.fit, "crf": rs.crf, "preset": rs.preset,
+            # The stream layout, not just whether source sound is used: a V2 cutaway has no
+            # audio stream while a muted V1 clip carries a silent one.
+            "audio_stream": audio, "source_audio": audio and clip.use_source_audio and
+            asset.has_audio, "gain": clip.gain_db, "v": 3,
         }, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:20]
 
@@ -211,35 +339,30 @@ class Renderer:
 
     def _assemble(self, v1: list[PlanClip], files: list[Path], rs: RenderSettings, work: Path,
                   result: RenderResult) -> Path:
-        chunks: list[list[int]] = [[]]
-        for i, clip in enumerate(v1):
-            if len(chunks[-1]) >= CHUNK_SIZE and clip.transition_in.type == "cut":
-                chunks.append([])
-            chunks[-1].append(i)
+        pieces = _layout(v1, rs.fps)
+        chunks = _split_chunks(pieces, CHUNK_SIZE)
         chunk_files = []
-        for n, idx in enumerate(chunks):
+        for n, chunk in enumerate(chunks):
             chunk_out = work / f"chunk_{n:03d}.mkv"
-            self._render_chunk([v1[i] for i in idx], [files[i] for i in idx], rs, chunk_out)
+            self._render_chunk(chunk, [files[p.clip] for p in chunk], rs, chunk_out)
             chunk_files.append(chunk_out)
         program = work / "program.mkv"
         if len(chunk_files) == 1:
             shutil.copyfile(chunk_files[0], program)
         else:
             listing = work / "chunks.txt"
-            listing.write_text("".join(f"file '{p.as_posix()}'\n" for p in chunk_files))
+            listing.write_text("".join(_concat_entry(p) for p in chunk_files), encoding="utf-8")
             self.ff.run(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
                          "-c", "copy", str(program)])
         result.log.append(f"assembled {len(v1)} clips in {len(chunk_files)} chunk(s)")
         return program
 
-    def _render_chunk(self, clips: list[PlanClip], files: list[Path], rs: RenderSettings,
+    def _render_chunk(self, pieces: list[_Piece], files: list[Path], rs: RenderSettings,
                       out: Path) -> None:
-        lengths = [frame_span(c.timeline_start_seconds, c.timeline_end_seconds, rs.fps) / rs.fps
-                   for c in clips]
         graph: list[str] = []
-        pending: list[int] = []
+        pending: list[tuple[str, str]] = []
         cur: tuple[str, str] | None = None
-        length = 0.0
+        length = 0  # frames
         label = 0
 
         def new(prefix: str) -> str:
@@ -247,66 +370,79 @@ class Renderer:
             label += 1
             return f"[{prefix}{label}]"
 
+        def sec(frames: int) -> str:
+            return f"{frames / rs.fps:.6f}"
+
+        def source(n: int) -> tuple[str, str]:
+            p = pieces[n]
+            if p.first == 0 and p.last == p.clip_frames:
+                return f"[{n}:v]", f"[{n}:a]"
+            v, a = new("v"), new("a")
+            sa, sb = (round(f * rs.sample_rate / rs.fps) for f in (p.first, p.last))
+            graph.append(f"[{n}:v]trim=start_frame={p.first}:end_frame={p.last},"
+                         f"setpts=PTS-STARTPTS{v}")
+            graph.append(f"[{n}:a]atrim=start_sample={sa}:end_sample={sb},"
+                         f"asetpts=PTS-STARTPTS{a}")
+            return v, a
+
         def flush() -> None:
             nonlocal cur, pending
             if not pending:
                 return
-            inputs = ([f"{cur[0]}{cur[1]}"] if cur else []) + [f"[{i}:v][{i}:a]" for i in pending]
+            inputs = ([cur] if cur else []) + pending
             if len(inputs) == 1:
-                cur = (f"[{pending[0]}:v]", f"[{pending[0]}:a]")
+                cur = inputs[0]
             else:
                 v, a = new("v"), new("a")
-                graph.append(f"{''.join(inputs)}concat=n={len(inputs)}:v=1:a=1{v}{a}")
+                joined = "".join(f"{x}{y}" for x, y in inputs)
+                graph.append(f"{joined}concat=n={len(inputs)}:v=1:a=1{v}{a}")
                 cur = (v, a)
             pending = []
 
-        for i, clip in enumerate(clips):
-            trans = clip.transition_in
-            if i == 0 or trans.type == "cut":
-                pending.append(i)
-                length += lengths[i]
+        for n, piece in enumerate(pieces):
+            src = source(n)
+            if n == 0 or piece.transition == "cut":
+                pending.append(src)
+                length += piece.frames
                 continue
             flush()
             assert cur is not None
-            d = round(trans.duration_seconds * rs.fps) / rs.fps
-            if trans.type == "crossfade" and d > 0:
+            k = piece.transition_frames
+            if piece.transition == "crossfade":
                 v, a, x, y = new("v"), new("a"), new("v"), new("v")
                 # xfade needs equal time bases; a concat output (1/1000000) meeting a clip
                 # intermediate (1/1000) would otherwise fail to configure.
                 graph.append(f"{cur[0]}settb=AVTB{x}")
-                graph.append(f"[{i}:v]settb=AVTB{y}")
-                graph.append(f"{x}{y}xfade=transition=fade:duration={d:.4f}:"
-                             f"offset={length - d:.4f}{v}")
-                graph.append(f"{cur[1]}[{i}:a]acrossfade=d={d:.4f}:c1=tri:c2=tri{a}")
+                graph.append(f"{src[0]}settb=AVTB{y}")
+                graph.append(f"{x}{y}xfade=transition=fade:duration={sec(k)}:"
+                             f"offset={sec(length - k)}{v}")
+                graph.append(f"{cur[1]}{src[1]}acrossfade=d={sec(k)}:c1=tri:c2=tri{a}")
                 cur = (v, a)
-                length += lengths[i] - d
+                length += piece.frames - k
             else:  # dip to black: fade out, fade in, no overlap
-                half = max(d / 2, 1 / rs.fps)
                 vo, vi, ao, ai, v, a = (new("v"), new("v"), new("a"), new("a"), new("v"),
                                         new("a"))
-                graph.append(f"{cur[0]}fade=t=out:st={length - half:.4f}:d={half:.4f}{vo}")
-                graph.append(f"[{i}:v]fade=t=in:st=0:d={half:.4f}{vi}")
-                graph.append(f"{cur[1]}afade=t=out:st={length - half:.4f}:d={half:.4f}{ao}")
-                graph.append(f"[{i}:a]afade=t=in:st=0:d={half:.4f}{ai}")
+                graph.append(f"{cur[0]}fade=t=out:st={sec(length - k)}:d={sec(k)}{vo}")
+                graph.append(f"{src[0]}fade=t=in:st=0:d={sec(k)}{vi}")
+                graph.append(f"{cur[1]}afade=t=out:st={sec(length - k)}:d={sec(k)}{ao}")
+                graph.append(f"{src[1]}afade=t=in:st=0:d={sec(k)}{ai}")
                 graph.append(f"{vo}{ao}{vi}{ai}concat=n=2:v=1:a=1{v}{a}")
                 cur = (v, a)
-                length += lengths[i]
+                length += piece.frames
         flush()
         assert cur is not None
+        if not graph:  # a single whole clip: no re-encode needed
+            self.ff.run(["-y", "-v", "error", "-i", str(files[0]), "-c", "copy", str(out)])
+            return
         args = ["-y", "-v", "error"]
         for f in files:
             args += ["-i", str(f)]
-        if graph:
-            script = out.with_suffix(".filter.txt")
-            script.write_text(";\n".join(graph), encoding="utf-8")
-            args += ["-filter_complex_script", str(script), "-map", cur[0], "-map", cur[1]]
-        else:
-            args += ["-map", "0:v:0", "-map", "0:a:0"]
-        args += ["-c:v", "libx264", "-preset", rs.preset, "-crf", str(rs.crf), "-r", f"{rs.fps}",
+        script = out.with_suffix(".filter.txt")
+        script.write_text(";\n".join(graph), encoding="utf-8")
+        args += ["-filter_complex_script", str(script), "-map", cur[0], "-map", cur[1],
+                 "-c:v", "libx264", "-preset", rs.preset, "-crf", str(rs.crf), "-r", f"{rs.fps}",
                  "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", str(rs.sample_rate),
-                 "-t", f"{length:.4f}", str(out)]
-        if not graph:  # a single clip: no re-encode needed
-            args = ["-y", "-v", "error", "-i", str(files[0]), "-c", "copy", str(out)]
+                 "-frames:v", str(length), "-t", sec(length), str(out)]
         self.ff.run(args)
 
     # ------------------------------------------------------------------ final pass
@@ -367,7 +503,7 @@ class Renderer:
             vchain.append(f"fade=t=out:st={length - plan.output.fade_out_seconds:.3f}:"
                           f"d={plan.output.fade_out_seconds:.3f}")
         if burn is not None:
-            vchain.append(f"subtitles=filename='{_escape_filter_path(burn)}':"
+            vchain.append(f"subtitles=filename={_escape_filter_path(burn)}:"
                           "force_style='FontSize=18,Outline=2,Shadow=0,MarginV=30'")
         vchain.append("format=yuv420p")
         graph.append(f"{vlabel}{','.join(vchain)}[vout]")
@@ -439,7 +575,7 @@ class Renderer:
                        ) -> list[str]:
         graph = ["[0:v]null[b0]"]
         for k, clip in enumerate(overlays):
-            start = round(clip.timeline_start_seconds * rs.fps) / rs.fps
+            start = frame_index(clip.timeline_start_seconds, rs.fps) / rs.fps
             end = start + frame_span(clip.timeline_start_seconds, clip.timeline_end_seconds,
                                      rs.fps) / rs.fps
             graph.append(f"[{first_input + k}:v]setpts=PTS-STARTPTS+{start:.4f}/TB[ov{k}]")

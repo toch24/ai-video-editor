@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from pydantic import ValidationError
+
 from ai_video_editor.domain.plan import EditPlan
 from ai_video_editor.domain.profile import CreatorProfile
 from ai_video_editor.errors import PlanValidationError
@@ -63,8 +65,21 @@ def write_plan_json(ws: Workspace, plan: EditPlan) -> Path:
 
 
 def load_plan_file(path: Path) -> EditPlan:
-    """Load a hand-edited plan JSON (strict schema: unknown fields are rejected)."""
-    return EditPlan.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    """Load a hand-edited plan JSON (strict schema: unknown fields are rejected).
+
+    A file that is not JSON or does not match the schema raises ``PlanValidationError``
+    with one message per problem, so commands report it instead of a traceback.
+    """
+    try:
+        return EditPlan.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PlanValidationError(f"invalid plan file {path}: not readable JSON ({exc})",
+                                  [str(exc)]) from exc
+    except ValidationError as exc:
+        errors = [f"{'.'.join(str(p) for p in e['loc']) or '(root)'}: {e['msg']}"
+                  for e in exc.errors()]
+        raise PlanValidationError(f"invalid plan file {path}: " + "; ".join(errors),
+                                  errors) from exc
 
 
 def plan_profile(ws: Workspace, plan: EditPlan) -> CreatorProfile | None:

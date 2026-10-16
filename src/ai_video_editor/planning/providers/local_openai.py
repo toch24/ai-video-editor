@@ -6,6 +6,7 @@ is not used to reach Claude; the Anthropic adapter uses the official SDK.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
 import urllib.request
@@ -18,7 +19,20 @@ from pydantic import ValidationError
 from ai_video_editor.errors import ProviderError
 from ai_video_editor.planning.providers.base import T, encode_image
 
-_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+def is_loopback_host(host: str) -> bool:
+    """True only for ``localhost`` and loopback addresses (127.0.0.0/8, ::1)."""
+    if host.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# Loopback servers are contacted directly: honoring http_proxy would hand the prompts,
+# frames and API key to whatever proxy the machine is configured with.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class LocalOpenAICompatibleProvider:
@@ -33,7 +47,7 @@ class LocalOpenAICompatibleProvider:
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
-        self.is_local = (urlparse(self.base_url).hostname or "") in _LOCAL_HOSTS
+        self.is_local = is_loopback_host(urlparse(self.base_url).hostname or "")
 
     def generate(self, *, system: str, prompt: str, schema: type[T],
                  images: list[Path] | None = None) -> T:
@@ -58,7 +72,8 @@ class LocalOpenAICompatibleProvider:
         req = urllib.request.Request(f"{self.base_url}/chat/completions",
                                      data=json.dumps(body).encode(), headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            opener = _DIRECT if self.is_local else urllib.request.build_opener()
+            with opener.open(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             raise ProviderError(f"model server returned {exc.code}: "

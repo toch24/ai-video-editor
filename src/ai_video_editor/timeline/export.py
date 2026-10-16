@@ -10,20 +10,31 @@ What each format keeps (asserted by tests/integration/test_export.py):
 - ``fcp_xml`` (Premiere, Resolve): all tracks and transitions; clip speed is dropped by the
   FCP 7 writer. Each clip carries an ``ave_clip=plan/clip`` comment so re-imports match by id.
 - ``fcpx_xml`` (Final Cut): all tracks; transitions and clip speed are dropped by the writer.
+  NTSC rates are written with rational frame durations (``1001/30000s``); rates Final Cut's
+  OTIO writer has no format for (e.g. 12.5, 48) are refused.
 - ``edl``: V1 only. Written by :func:`_write_edl`, not the OTIO adapter, because that adapter
   emits wrong source-out times for speed changes and attaches the outgoing clip's speed and
   media path to the dissolve event. EDL dissolves start at the incoming clip's first
-  frame, so EDL keeps the plan's own clip geometry instead of the centred cut.
+  frame, so EDL keeps the plan's own clip geometry instead of the centred cut. The header
+  says ``FCM: DROP FRAME`` at 29.97/59.94 and ``FCM: NON-DROP FRAME`` otherwise.
+
+NTSC rates (29.97 etc., carried rounded in the plan) are snapped to the exact 1000/1001
+rate first so every format puts frames on the grid the NLE uses.
 """
 
 from __future__ import annotations
 
 import math
+import re
+from fractions import Fraction
 from pathlib import Path
 
 from ai_video_editor.domain.models import MediaAsset
 from ai_video_editor.domain.plan import EditPlan, PlanClip, Track
-from ai_video_editor.errors import EditorError
+from ai_video_editor.errors import EditorError, PlanValidationError
+from ai_video_editor.media.timebase import is_ntsc
+from ai_video_editor.planning.validation import SAFE_PLAN_ID
+from ai_video_editor.timeline.adapters import FCPX_RATES, exact_rate, rescale_fcpx_times
 from ai_video_editor.timeline.importer import parse_timecode
 from ai_video_editor.workspace import Workspace
 
@@ -43,16 +54,19 @@ FORMAT_INFO = {
 }
 
 
-def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None):
+def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None,
+               time_rate: float | None = None):
     """Build the OTIO timeline for ``plan`` on a whole-frame grid.
 
     Every position is converted to integer frames once and V1 is laid out from cut
     boundaries, so rounding can never open gaps or let the clips drift against each other.
+    ``time_rate`` labels those frame counts with another rate (see :func:`_write_fcpx`).
     """
     import opentimelineio as otio
     from opentimelineio.opentime import RationalTime, TimeRange
 
-    rate = fps or plan.output.fps
+    rate = exact_rate(fps or plan.output.fps)
+    label = time_rate or rate
     assets = {a.id: a for a in ws.repo.list(
         MediaAsset, id=sorted({c.media_asset_id for c in plan.clips}))}
 
@@ -61,7 +75,7 @@ def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None):
         return math.floor(seconds * rate + 0.5 + 1e-9)
 
     def rt(frames: float) -> RationalTime:
-        return RationalTime(frames, rate)
+        return RationalTime(frames, label)
 
     def media_ref(asset: MediaAsset):
         offset = parse_timecode(asset.start_timecode, asset.fps) or 0.0
@@ -153,7 +167,7 @@ def _write_edl(ws: Workspace, plan: EditPlan, path: Path) -> None:
     """CMX 3600 EDL of V1 on the plan's own geometry (see module docstring)."""
     from opentimelineio.opentime import RationalTime
 
-    rate = plan.output.fps
+    rate = exact_rate(plan.output.fps)
     primary = plan.track_clips(Track.V1)
     assets = {a.id: a for a in ws.repo.list(
         MediaAsset, id=sorted({c.media_asset_id for c in primary}))}
@@ -164,7 +178,9 @@ def _write_edl(ws: Workspace, plan: EditPlan, path: Path) -> None:
     def tc(frames: int) -> str:
         return RationalTime(frames, rate).to_timecode(rate)
 
-    lines = [f"TITLE: {plan.id} draft", ""]
+    # OTIO writes drop-frame timecode at 29.97/59.94 (';'); say so for readers that ask.
+    fcm = "DROP FRAME" if is_ntsc(rate) and round(rate) in (30, 60) else "NON-DROP FRAME"
+    lines = [f"TITLE: {plan.id} draft", f"FCM: {fcm}", ""]
     for i, clip in enumerate(primary):
         asset = assets[clip.media_asset_id]
         reel = _edl_reel(asset)
@@ -194,13 +210,40 @@ def _write_edl(ws: Workspace, plan: EditPlan, path: Path) -> None:
             lines.append(f"{number}  {reel:<8} V     C        "
                          f"{tc(src_in)} {tc(src_out)} {tc(rec_in)} {tc(rec_out)}")
         if abs(clip.speed - 1.0) > 1e-6:
-            lines.append(f"M2   {reel:<8}\t\t{rate * clip.speed:.1f}\t\t\t{tc(src_in)}")
+            # Three decimals keep NTSC speeds exact (48.0/23.976 would read as 2.002x); the
+            # reader only accepts ':' in the M2 timecode, so drop-frame ';' is spelled ':'.
+            lines.append(f"M2   {reel:<8}\t\t{rate * clip.speed:.3f}\t\t\t"
+                         f"{tc(src_in).replace(';', ':')}")
         lines.append(f"* FROM CLIP NAME:  {asset.filename}")
         # The reader takes the incoming clip's media from FROM CLIP on a dissolve event.
         lines.append(f"* FROM CLIP: {Path(asset.path).as_uri()}")
         if n and trans.type == "dip_to_black":
             lines.append(f"* {EDL_DIP_MARKER} (written as a dissolve; EDL has no dip)")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_fcpx(ws: Workspace, plan: EditPlan, path: Path) -> None:
+    """FCPXML through OTIO, at NTSC rates too (the adapter only knows integer rates).
+
+    NTSC frames are laid out on the exact grid but labelled with the integer rate, which
+    the writer handles; every written time is then scaled by 1001/1000 and the formats get
+    the rational frame duration, which puts each time exactly on the NTSC frame grid.
+    """
+    import opentimelineio as otio
+
+    rate = exact_rate(plan.output.fps)
+    nominal = round(rate)
+    if nominal not in FCPX_RATES or not (rate == nominal or is_ntsc(rate)):
+        raise EditorError(f"fcpx_xml cannot carry {plan.output.fps:g} fps (Final Cut formats: "
+                          "23.976, 24, 25, 29.97, 30, 50, 59.94, 60); export otio or fcp_xml")
+    if rate == nominal:
+        otio.adapters.write_to_file(build_otio(ws, plan), str(path), adapter_name="fcpx_xml")
+        return
+    xml = otio.adapters.write_to_string(build_otio(ws, plan, time_rate=nominal),
+                                        adapter_name="fcpx_xml")
+    xml = rescale_fcpx_times(xml, Fraction(1001, 1000))
+    xml = re.sub(r'frameDuration="[^"]*"', f'frameDuration="1001/{nominal * 1000}s"', xml)
+    path.write_text(xml, encoding="utf-8")
 
 
 def _loss_warnings(plan: EditPlan, fmt: str) -> list[str]:
@@ -228,6 +271,10 @@ def export_plan(ws: Workspace, plan: EditPlan, fmt: str, output: Path | None = N
     if fmt not in EXPORT_FORMATS:
         raise EditorError(f"unknown export format '{fmt}'; use one of {sorted(EXPORT_FORMATS)}")
     adapter, suffix = EXPORT_FORMATS[fmt]
+    if not SAFE_PLAN_ID.fullmatch(plan.id):
+        # Checked before output_path(), which creates directories named after the id.
+        raise PlanValidationError(f"plan id '{plan.id}' may only contain letters, digits, "
+                                  "'_' and '-'")
     if not plan.track_clips(Track.V1):
         raise EditorError(f"plan {plan.id} has no V1 clips to export")
     warnings = _loss_warnings(plan, fmt)
@@ -241,6 +288,9 @@ def export_plan(ws: Workspace, plan: EditPlan, fmt: str, output: Path | None = N
         if dropped:
             warnings.insert(0, f"EDL holds one video track; dropped {', '.join(dropped)}")
         _write_edl(ws, plan, path)
+        return path, warnings
+    if fmt == "fcpx_xml":
+        _write_fcpx(ws, plan, path)
         return path, warnings
     otio.adapters.write_to_file(build_otio(ws, plan), str(path), adapter_name=adapter)
     return path, warnings

@@ -28,10 +28,16 @@ def _group(cli: click.Group, name: str, help_text: str) -> click.Group:
     return group
 
 
-def _print_revision(c: Context, revised: EditPlan, n_events: int) -> None:
+def _print_revision(c: Context, revised: EditPlan, n_events: int,
+                    warnings: list[str]) -> None:
+    from ai_video_editor.feedback.corrections import ALREADY_APPLIED
     from ai_video_editor.planning.service import plan_summary
 
     click.echo(plan_summary(revised))  # includes the revision's warnings
+    repeat = [w for w in warnings if w.startswith(ALREADY_APPLIED)]
+    if repeat:  # idempotent re-apply: say so instead of claiming new feedback
+        click.echo(repeat[0])
+        return
     click.echo(f"recorded {n_events} feedback event(s)")
     click.echo(f"saved revision {revised.id} (parent {revised.parent_plan_id}) -> "
                f"{c.ws.output_path('plans', f'{revised.id}.json')}")
@@ -66,9 +72,9 @@ def register(cli: click.Group) -> None:
 
         original = c.ws.repo.get(EditPlan, plan_id)
         ops = parse_cli_ops(reject, keep, trim, move, replace, transition, speed, note)
-        revised, events, _ = apply_corrections(c.ws, original, ops, source="cli",
-                                               explanation=note)
-        _print_revision(c, revised, len(events))
+        revised, events, warnings = apply_corrections(c.ws, original, ops, source="cli",
+                                                      explanation=note)
+        _print_revision(c, revised, len(events), warnings)
 
     @plan.command("diff")
     @click.argument("plan_a")
@@ -95,9 +101,9 @@ def register(cli: click.Group) -> None:
         from ai_video_editor.feedback.corrections import CorrectionSet, apply_correction_set
 
         original = c.ws.repo.get(EditPlan, plan_id)
-        revised, events, _ = apply_correction_set(
+        revised, events, warnings = apply_correction_set(
             c.ws, original, CorrectionSet.load(corrections))
-        _print_revision(c, revised, len(events))
+        _print_revision(c, revised, len(events), warnings)
 
     @feedback.command("template")
     @click.argument("plan_id")
@@ -110,7 +116,9 @@ def register(cli: click.Group) -> None:
         from ai_video_editor.feedback.corrections import correction_template
 
         p = c.ws.repo.get(EditPlan, plan_id)
-        path = output or c.ws.output_path("plans", f"{p.id}.corrections.json")
+        # A user-chosen file is confined like render/export outputs (never the catalog).
+        path = c.ws.ensure_output_path(output) if output else c.ws.output_path(
+            "plans", f"{p.id}.corrections.json")
         if path.exists() and not force:
             raise EditorError(f"{path} exists; use --force to overwrite")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +141,13 @@ def register(cli: click.Group) -> None:
         original = c.ws.repo.get(EditPlan, plan_id)
         result = import_edited_timeline(c.ws, original, path, rate=rate, sequence=sequence,
                                         explanation=note)
+        from ai_video_editor.feedback.corrections import ALREADY_APPLIED
+
         click.echo(result.diff.summary)
+        repeat = [w for w in result.warnings if w.startswith(ALREADY_APPLIED)]
+        if repeat:
+            click.echo(repeat[0])
+            return
         click.echo(f"recorded {len(result.events)} feedback event(s)")
         click.echo(f"saved revision {result.plan.id} (parent {original.id})")
 

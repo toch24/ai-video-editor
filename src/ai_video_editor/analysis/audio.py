@@ -209,12 +209,15 @@ def analyze_audio(
         energy_curve_path=str(curve_path),
     )
     if with_beats:
-        if duration > MAX_BEAT_SECONDS:
+        # Container metadata can understate the real length (VBR MP3 without a header,
+        # concatenated recordings), so trust what was actually decoded as well.
+        guard = max(duration, curve.size * HOP_SECONDS)
+        if guard > MAX_BEAT_SECONDS:
             features.notes.append(
-                f"beat tracking skipped: {duration:.0f}s exceeds {MAX_BEAT_SECONDS}s"
+                f"beat tracking skipped: {guard:.0f}s exceeds {MAX_BEAT_SECONDS}s"
             )
         else:
-            y = ff.read_audio(path, sample_rate=BEAT_SR)
+            y = ff.read_audio(path, sample_rate=BEAT_SR, duration=MAX_BEAT_SECONDS)
             bpm, beats, onsets, method = beat_analysis(y, BEAT_SR)
             features.tempo_bpm = bpm
             features.beat_times = beats

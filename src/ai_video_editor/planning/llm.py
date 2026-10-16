@@ -16,7 +16,7 @@ import math
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_video_editor.domain.plan import EditPlan, PlanTransition, Track
 from ai_video_editor.domain.profile import DistStat, EditDriver, ProfileStatistics, Stat
@@ -28,7 +28,13 @@ from ai_video_editor.planning.baseline import (
     music_bed,
     plan_baseline,
 )
-from ai_video_editor.planning.compiler import Placement, compile_plan, planner_info, program_length
+from ai_video_editor.planning.compiler import (
+    Placement,
+    compile_plan,
+    planner_info,
+    program_length,
+    v1_layout,
+)
 from ai_video_editor.planning.context import PlanningContext
 from ai_video_editor.planning.providers.base import LLMProvider
 from ai_video_editor.planning.validation import validate_plan
@@ -39,7 +45,8 @@ PLANNER_VERSION = "1"
 
 
 class LLMClipChoice(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # NaN/inf from a model must fail parsing (-> ProviderError -> baseline fallback).
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     candidate_id: str
     track: Literal["V1", "V2"] = "V1"
@@ -48,14 +55,15 @@ class LLMClipChoice(BaseModel):
     in_offset_seconds: float | None = Field(
         default=None, description="Visual units only: start this far into the unit.")
     overlay_at_seconds: float | None = Field(
-        default=None, description="V2 only: program time where the cutaway starts.")
+        default=None, description="V2 only: where the cutaway starts, in seconds from the "
+        "start of the section being planned (the whole edit when it has no sections).")
     transition_in: Literal["cut", "crossfade", "dip_to_black"] = "cut"
     rationale: str = Field(description="One short sentence: why this choice.")
     evidence_refs: list[str] = Field(default_factory=list)
 
 
 class LLMPlanDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clips: list[LLMClipChoice]
     notes: str = ""
@@ -71,7 +79,8 @@ close to the target duration.
 - Speech units are cut on sentence boundaries by the system; a shorter duration keeps \
 only the first whole sentences.
 - Visual units can be trimmed: give duration_seconds and optionally in_offset_seconds.
-- V2 cutaways show a visual unit over the V1 sound at overlay_at_seconds (program time).
+- V2 cutaways show a visual unit over the V1 sound from overlay_at_seconds, counted \
+from the start of the section you are planning (the start of the edit when unsectioned).
 - Follow the creator profile where its confidence is medium or high; treat low \
 confidence values as hints and defaults as neutral.
 - Respect the requested ordering strategy and the brief.
@@ -194,6 +203,11 @@ def draft_to_placements(ctx: PlanningContext, draft: LLMPlanDraft, warnings: lis
     used: set[str] = set()
     for choice in draft.clips:
         cand = ctx.pool.by_id.get(choice.candidate_id)
+        numbers = (choice.duration_seconds, choice.in_offset_seconds, choice.overlay_at_seconds)
+        if any(x is not None and not math.isfinite(x) for x in numbers):
+            # Drafts built without validation can still carry NaN/inf; never plan with them.
+            warnings.append(f"model gave a non-finite time for {choice.candidate_id!r}; skipped")
+            continue
         if cand is None:
             warnings.append(f"model referenced unknown candidate {choice.candidate_id!r}; skipped")
             continue
@@ -241,8 +255,24 @@ def draft_to_placements(ctx: PlanningContext, draft: LLMPlanDraft, warnings: lis
                 duration_seconds=ctx.transition_seconds.get(choice.transition_in, 0.5)
                 if choice.transition_in != "cut" else 0.0)
         out.append(placement)
-    _snap_to_beats(ctx, out)
     return out
+
+
+def _anchor_overlays(placements: list[Placement],
+                     anchors: list[tuple[Placement, int, float]]) -> None:
+    """Turn section-relative cutaway times into program times.
+
+    Each section's model call sees only its own budget, so its overlay times count from
+    that section's start. Resolve them against the final V1 layout (after fitting and
+    crossfades): ``anchors`` holds (V2 placement, index of the section's first V1
+    placement, offset).
+    """
+    v1 = [p for p in placements if p.track == Track.V1]
+    starts = {id(p): start for p, start, _ in v1_layout(placements)}
+    end = program_length(placements)
+    for p, first, offset in anchors:
+        section_start = next((starts[id(q)] for q in v1[first:] if id(q) in starts), end)
+        p.timeline_start = max(0.0, section_start + offset)
 
 
 def _fit_duration(ctx: PlanningContext, placements: list[Placement], target: float) -> None:
@@ -289,6 +319,7 @@ class LLMPlanner:
         prompt_hashes: list[str] = []
         for attempt in range(1, self.max_attempts + 1):
             placements: list[Placement] = []
+            anchors: list[tuple[Placement, int, float]] = []
             try:
                 for cands, budget, section in self._sections(ctx):
                     prompt = build_prompt(ctx, cands, budget, section) + feedback
@@ -296,27 +327,44 @@ class LLMPlanner:
                         (SYSTEM_PROMPT + prompt).encode()).hexdigest()[:16])
                     draft = self.provider.generate(system=SYSTEM_PROMPT, prompt=prompt,
                                                    schema=LLMPlanDraft)
-                    placements += draft_to_placements(ctx, draft, warnings)
-            except ProviderError as exc:
+                    first_v1 = sum(1 for p in placements if p.track == Track.V1)
+                    drafted = draft_to_placements(ctx, draft, warnings)
+                    anchors += [(p, first_v1, p.timeline_start or 0.0)
+                                for p in drafted if p.track == Track.V2]
+                    placements += drafted
+            except (ProviderError, ValidationError) as exc:
+                # A provider that parses without wrapping schema errors lands here too.
                 warnings.append(f"LLM planner failed ({exc}); used the baseline planner")
                 return self._fallback(ctx, warnings)
             speechy = any(p.track == Track.V2 for p in placements) or ctx.driver in (
                 EditDriver.SPEECH, EditDriver.MIXED)
-            _fit_duration(ctx, placements, ctx.target)
             if not any(p.track == Track.V1 for p in placements):
                 feedback = "\n\nYour previous answer had no usable V1 clips. Use candidate ids."
                 continue
+            # Beats are program times, so snap once over all sections.
+            _snap_to_beats(ctx, placements)
             primary = [p for p in placements if p.track == Track.V1]
             if all(p.transition.type == "cut" for p in primary):
                 apply_transitions(ctx, placements)  # model chose none: use the creator's rates
+            # Fit after transitions so crossfade overlaps are part of the length.
+            _fit_duration(ctx, placements, ctx.target)
+            _anchor_overlays(placements, anchors)
             program = program_length(placements)
             placements += music_bed(ctx, program, warnings, under_speech=speechy)
+            target = ctx.target
+            attempt_warnings: list[str] = []
+            if program > ctx.target + ctx.tolerance and not ctx.request.strict_duration:
+                # As in the baseline: a non-strict request keeps the whole selection.
+                attempt_warnings.append(
+                    f"assembly is {program:.1f}s, longer than the {ctx.target:.1f}s target")
+                target = program
             info = planner_info(ctx, PLANNER_NAME, PLANNER_VERSION,
                                 provider=self.provider.name,
                                 model=getattr(self.provider, "served_by", None)
                                 or self.provider.model,
                                 prompt_hash=",".join(prompt_hashes))
-            plan = compile_plan(ctx, placements, info, warnings=warnings)
+            plan = compile_plan(ctx, placements, info, target=target,
+                                warnings=[*warnings, *attempt_warnings])
             report = validate_plan(ctx.ws, plan, profile=ctx.profile)
             if report.ok:
                 if not self.provider.is_local:

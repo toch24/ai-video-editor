@@ -39,18 +39,44 @@ class Placement:
         return (self.source_end - self.source_start) / self.speed
 
 
+def v1_layout(placements: list[Placement]) -> list[tuple[Placement, float, PlanTransition]]:
+    """(placement, program start, effective transition) for every V1 clip that compiles.
+
+    The single source of V1 timing: ``compile_plan``, ``program_length`` and planners that
+    place V2 relative to V1 all use it, so crossfade overlaps are counted the same way.
+    """
+    out: list[tuple[Placement, float, PlanTransition]] = []
+    t = 0.0
+    prev: Placement | None = None
+    for p in placements:
+        if p.track != Track.V1 or p.duration < MIN_CLIP_SECONDS:
+            continue
+        trans = p.transition
+        start = t
+        if prev is None or trans.type == "cut":
+            trans = PlanTransition()
+        elif trans.type == "crossfade":
+            d = round(min(trans.duration_seconds, 0.45 * p.duration, 0.45 * prev.duration), 3)
+            trans = PlanTransition(type="crossfade", duration_seconds=d) if d >= 0.04 \
+                else PlanTransition()
+            start = t - trans.duration_seconds
+        elif trans.type == "dip_to_black":
+            d = round(min(trans.duration_seconds, 0.9 * p.duration, 0.9 * prev.duration), 3)
+            trans = PlanTransition(type="dip_to_black", duration_seconds=d) if d >= 0.04 \
+                else PlanTransition()
+        out.append((p, start, trans))
+        t = start + p.duration
+        prev = p
+    return out
+
+
 def program_length(placements: list[Placement]) -> float:
     """Length of the V1 sequence, accounting for crossfade overlaps."""
-    total, prev = 0.0, None
-    for p in placements:
-        if p.track != Track.V1:
-            continue
-        overlap = 0.0
-        if prev is not None and p.transition.type == "crossfade":
-            overlap = min(p.transition.duration_seconds, 0.45 * p.duration, 0.45 * prev.duration)
-        total += p.duration - overlap
-        prev = p
-    return total
+    layout = v1_layout(placements)
+    if not layout:
+        return 0.0
+    p, start, _ = layout[-1]
+    return start + p.duration
 
 
 def compile_plan(
@@ -70,28 +96,9 @@ def compile_plan(
         counter += 1
         return f"c{counter:03d}"
 
-    t = 0.0
-    prev: Placement | None = None
-    for p in placements:
-        if p.track != Track.V1 or p.duration < MIN_CLIP_SECONDS:
-            continue
-        trans = p.transition
-        start = t
-        if prev is None or trans.type == "cut":
-            trans = PlanTransition()
-        elif trans.type == "crossfade":
-            d = round(min(trans.duration_seconds, 0.45 * p.duration, 0.45 * prev.duration), 3)
-            trans = PlanTransition(type="crossfade", duration_seconds=d) if d >= 0.04 \
-                else PlanTransition()
-            start = t - trans.duration_seconds
-        elif trans.type == "dip_to_black":
-            d = round(min(trans.duration_seconds, 0.9 * p.duration, 0.9 * prev.duration), 3)
-            trans = PlanTransition(type="dip_to_black", duration_seconds=d) if d >= 0.04 \
-                else PlanTransition()
+    for p, start, trans in v1_layout(placements):
         clips.append(_clip(next_id(), p, Track.V1, round(start, 4), trans))
-        t = start + p.duration
-        prev = p
-    program = t
+    program = program_length(placements)
 
     taken: list[tuple[float, float]] = []
     for p in sorted((p for p in placements if p.track == Track.V2),

@@ -3,6 +3,13 @@
 Mapping is explicit about uncertainty. Every decision records how its media was found
 (exact path, file name, clip name, stem) and a confidence. Clips that cannot be mapped
 are kept with ``media_asset_id=None`` and reported, never silently dropped.
+
+Re-importing the same file (same ``original_path``) updates that reference in place: it
+keeps its id, its decisions are replaced and any examples a profile built from it are
+rebuilt, so profiles (``source_timeline_ids``) and eval holdout ids keep working.
+
+EDL source times are absolute source timecode: they are made relative to the file's start
+timecode whenever that reading fits the file, and taken as file time otherwise.
 """
 
 from __future__ import annotations
@@ -57,6 +64,20 @@ def parse_timecode(tc: str | None, fps: float | None) -> float | None:
     return frames / fps
 
 
+def _path_key(path: str | None) -> str | None:
+    """Catalog lookup key for a media path read from a timeline file (None if unusable).
+
+    The path comes from the file, not the user: '~nosuchuser/x' or an embedded NUL make
+    path resolution raise, and such a clip is simply not matched by path.
+    """
+    if not path:
+        return None
+    try:
+        return str(normalize_path(path))
+    except (RuntimeError, ValueError, OSError):
+        return None
+
+
 @dataclass
 class Mapping:
     asset: MediaAsset | None
@@ -85,26 +106,41 @@ class MediaIndex:
         return asset
 
     @staticmethod
-    def _file_offset(asset: MediaAsset, raw: RawClip) -> tuple[float, list[str], bool]:
-        notes: list[str] = []
-        if raw.available_start is not None:
-            start = raw.source_start - raw.available_start
-        else:
-            start = raw.source_start
-        duration = asset.duration_seconds or 0.0
-        used_tc = False
-        if start + raw.source_duration > duration + 0.25 and asset.start_timecode:
-            tc = parse_timecode(asset.start_timecode, asset.fps)
-            if tc is not None and start - tc >= 0:
-                start -= tc
-                used_tc = True
-                notes.append(f"source time converted using start timecode {asset.start_timecode}")
-        return start, notes, used_tc
-
-    def _fits(self, asset: MediaAsset, raw: RawClip) -> bool:
-        start, _, _ = self._file_offset(asset, raw)
+    def _range_fits(asset: MediaAsset, start: float, raw: RawClip) -> bool:
         tol = max(0.1, 2.0 / (asset.fps or 25.0))
         return start >= -tol and start + raw.source_duration <= (asset.duration_seconds or 0) + tol
+
+    @classmethod
+    def _file_offset(cls, asset: MediaAsset, raw: RawClip) -> tuple[float, list[str], bool, bool]:
+        """Seconds into the file, notes, whether the start timecode was used, and whether
+        the raw and the timecode-relative reading both fitted the file (ambiguous)."""
+        notes: list[str] = []
+        tc = parse_timecode(asset.start_timecode, asset.fps) if asset.start_timecode else None
+        start = raw.source_start - (raw.available_start or 0.0)
+        use_tc = ambiguous = False
+        if tc:
+            relative_fits = cls._range_fits(asset, start - tc, raw)
+            raw_fits = cls._range_fits(asset, start, raw)
+            if raw.available_start is None:
+                # EDLs carry absolute source timecode, so the file-relative reading wins
+                # whenever it fits, even when the raw value fits too (small or record-run
+                # timecode). Zero-based EDLs from some tools still map through the raw value.
+                use_tc = relative_fits or (not raw_fits and start - tc >= 0)
+                ambiguous = relative_fits and raw_fits
+            else:
+                # The reference's available range already gives media time; the timecode
+                # is only a fallback for writers that put absolute timecode in source ranges.
+                use_tc = start + raw.source_duration > (asset.duration_seconds or 0.0) + 0.25 \
+                    and start - tc >= 0
+        if use_tc and tc:
+            start -= tc
+            notes.append(f"source time converted using start timecode {asset.start_timecode}")
+            if ambiguous:
+                notes.append("the source time also fits the file without the timecode offset")
+        return start, notes, use_tc, ambiguous
+
+    def _fits(self, asset: MediaAsset, raw: RawClip) -> bool:
+        return self._range_fits(asset, self._file_offset(asset, raw)[0], raw)
 
     def _pick(self, group: list[MediaAsset], raw: RawClip) -> tuple[MediaAsset | None, bool]:
         group = list({self._canon(a).id: self._canon(a) for a in group}.values())
@@ -123,8 +159,9 @@ class MediaIndex:
         name = (raw.name or "").strip().lower()
 
         found: list[tuple[MediaAsset, float, str]] = []
-        if path and str(normalize_path(path)) in self.by_path:
-            found.append((self._canon(self.by_path[str(normalize_path(path))]), 1.0, "path"))
+        key = _path_key(path)
+        if key is not None and key in self.by_path:
+            found.append((self._canon(self.by_path[key]), 1.0, "path"))
         lookups = [("name", name), ("url_filename", url_base)]
         if not prefer_name:
             lookups.reverse()
@@ -150,10 +187,12 @@ class MediaIndex:
             conf *= 0.7
             notes.append("clip name and media path point to different files; "
                          f"used {method} match {asset.filename}")
-        start, tc_notes, used_tc = self._file_offset(asset, raw)
+        start, tc_notes, used_tc, ambiguous = self._file_offset(asset, raw)
         notes += tc_notes
         if used_tc:
             method += "+timecode"
+        if ambiguous:
+            conf *= 0.9
         if not self._fits(asset, raw):
             conf *= 0.4
             notes.append(
@@ -240,12 +279,6 @@ def _decisions(raw: RawTimeline, index: MediaIndex, timeline_id: str
     return decisions, unmapped, low
 
 
-def _remove_existing(ws: Workspace, project: Project, original: str) -> None:
-    for old in ws.repo.list(ReferenceTimeline, project_id=project.id):
-        if old.original_path == original:
-            remove_timeline(ws, old.id)
-
-
 def remove_timeline(ws: Workspace, timeline_id: str) -> None:
     with ws.repo.transaction():
         ws.repo.delete_where(EditDecision, reference_timeline_id=timeline_id)
@@ -271,13 +304,20 @@ def import_timeline(
             raise TimelineImportError("EDL import needs --rate (no footage frame rate to infer)")
         rate = round(Counter(rates).most_common(1)[0][0], 3)
     raw = read_timeline(path, rate=rate, sequence=sequence)
-    timeline_id = new_id("tl")
+    # Re-importing the same file (e.g. after ingesting missing footage) updates that
+    # reference in place: profiles (source_timeline_ids) and eval holdouts keep its id.
+    existing = [t for t in ws.repo.list(ReferenceTimeline, project_id=project.id)
+                if t.original_path == str(path)]
+    timeline_id = existing[0].id if existing else new_id("tl")
+    if existing and render_asset_id is None:
+        render_asset_id = existing[0].render_asset_id
     index = MediaIndex(ws.assets(project.id))
     decisions, unmapped, low = _decisions(raw, index, timeline_id)
 
     # Keep a copy so the import stays reproducible if the export is moved or deleted.
     stored = ws.cache_path("imports", timeline_id, path.name)
     if path.is_dir():
+        shutil.rmtree(stored, ignore_errors=True)
         shutil.copytree(path, stored)
     else:
         shutil.copy2(path, stored)
@@ -311,10 +351,23 @@ def import_timeline(
         render_asset_id=render_asset_id,
         warnings=warnings,
     )
-    _remove_existing(ws, project, str(path))
-    with ws.repo.transaction():
+    # Profiles built from this timeline hold examples of its old decisions; rebuild them so
+    # they keep working (profile statistics refresh on the next 'profile build').
+    had_examples = bool(existing) and bool(
+        ws.repo.list(EditExample, reference_timeline_id=timeline_id))
+    with ws.repo.transaction():  # replace and save together: a crash never loses the reference
+        for old in existing:
+            ws.repo.delete_where(EditDecision, reference_timeline_id=old.id)
+            ws.repo.delete_where(EditExample, reference_timeline_id=old.id)
+            if old.id != timeline_id:
+                ws.repo.delete(ReferenceTimeline, old.id)
         ws.repo.save(timeline)
         ws.repo.save_many(decisions)
+        if had_examples:
+            from ai_video_editor.style.examples import rebuild_examples
+            from ai_video_editor.style.statistics import load_context
+
+            rebuild_examples(ws, [load_context(ws, timeline)])
     return ImportReport(timeline, decisions, unmapped, low)
 
 

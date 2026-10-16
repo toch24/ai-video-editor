@@ -30,7 +30,10 @@ independent from OTIO and export it back to OTIO-supported formats for NLE hando
 - No proprietary project parsing. Users export an interchange file once per project.
 - EDL carries little: one video track, reel/clip names rather than paths, timecode-based
   source times. Relinking falls back to file names and start timecodes, and mapping
-  confidence is lowered accordingly.
+  confidence is lowered accordingly. Exported EDLs carry an `FCM` header (drop-frame at
+  29.97/59.94); a drop-frame EDL read at 30 or 60 is read at the 1000/1001 rate.
+- `fcpx_xml` writes 23.976/29.97/59.94 with a rational `frameDuration` (1001/N000s) and
+  refuses rates Final Cut has no format for; use `otio` or `fcp_xml` for those.
 - Effects, titles and generators that OTIO cannot represent are reported as warnings with
   their names, never silently dropped.
 - If no timeline can be exported, a rendered reference video can still be analysed, but

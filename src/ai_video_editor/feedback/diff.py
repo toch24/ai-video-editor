@@ -11,13 +11,15 @@ Re-importing an edited timeline builds a proper revision: V1 from the first vide
 V2 from the others, M1 from audio clips of music assets (or on audio tracks 2+). NLEs
 place a crossfade's cut in the middle of the transition while the plan model overlaps
 the incoming clip by the full duration, so handles are added back from the transition's
-in/out offsets. Clips that cannot be mapped to catalogued media are reported, never
-silently dropped.
+in/out offsets. The editor's dissolve lengths are kept (the planner's 0.45 x clip clamp is
+undone), so the revision has the edit's cut points and length. Clips that cannot be
+mapped to catalogued media are reported, never silently dropped.
 """
 
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -41,15 +43,23 @@ from ai_video_editor.domain.models import (
 from ai_video_editor.domain.plan import EditPlan, PlanClip, PlanTransition, Track
 from ai_video_editor.errors import TimelineImportError
 from ai_video_editor.feedback.corrections import (
+    ALREADY_APPLIED,
     MIN_TRANSITION,
     _best_shot,
     event_context,
     finalize_revision,
     first_free_ids,
+    identical_revision,
     persist_revision,
     relayout,
 )
-from ai_video_editor.timeline.adapters import RawClip, basename_of, detect_format, read_timeline
+from ai_video_editor.timeline.adapters import (
+    RawClip,
+    basename_of,
+    detect_format,
+    load_otio,
+    read_timeline,
+)
 from ai_video_editor.timeline.export import EDL_DIP_MARKER
 from ai_video_editor.timeline.importer import MIN_CONFIDENCE, Mapping, MediaIndex
 from ai_video_editor.workspace import Workspace
@@ -449,10 +459,9 @@ def _side_info(path: Path, fmt: str, rate: float | None, sequence: str | None) -
     """
     import opentimelineio as otio
 
-    kwargs: dict[str, Any] = {"rate": rate} if fmt == "cmx_3600" else {}
-    try:
-        result = otio.adapters.read_from_file(str(path), adapter_name=fmt, **kwargs)
-    except Exception:  # read_timeline already reported a usable error for this file
+    try:  # same NTSC handling as read_timeline, so the keys line up
+        result, _, _ = load_otio(path, fmt, rate)
+    except TimelineImportError:  # read_timeline already reported a usable error for this file
         return _SideInfo({}, {}, set())
     if isinstance(result, otio.schema.Timeline):
         timelines = [result]
@@ -475,8 +484,10 @@ def _side_info(path: Path, fmt: str, rate: float | None, sequence: str | None) -
                 pending = (item.in_offset.to_seconds(), item.out_offset.to_seconds())
                 continue
             if isinstance(item, otio.schema.Clip):
-                key = (kind, counters[kind],
-                       round(track.range_of_child(item).start_time.to_seconds(), 3))
+                # Rounded twice exactly like RawClip.timeline_start then _key, or e.g.
+                # 1.5015015 (36 frames at 23.976) keys as 1.501 here but 1.502 there.
+                start = round(track.range_of_child(item).start_time.to_seconds(), 6)
+                key = (kind, counters[kind], round(start, 3))
                 hint = _clip_hint(item.metadata)
                 if hint is not None:
                     info.hints[key] = hint
@@ -584,7 +595,10 @@ class _TimelineReader:
                 clip.use_source_audio = self._has_sound(clip, raw_clip, sound_raw)
         plan = self.original.model_copy(deep=True)
         plan.clips = [c for c, _ in v1] + v2 + m1
+        wanted = {c.id: c.transition_in.duration_seconds for c, _ in v1
+                  if c.transition_in.type == "crossfade"}
         self.warnings += relayout(plan, [c for c, _ in v1])
+        self.warnings += _keep_dissolves(plan, wanted)
         return plan
 
     def _primary(self, raws: list[RawClip]) -> list[tuple[PlanClip, RawClip]]:
@@ -659,6 +673,47 @@ class _TimelineReader:
             if overlap >= need:
                 return True
         return False
+
+
+def _keep_dissolves(plan: EditPlan, wanted: dict[str, float]) -> list[str]:
+    """Undo ``relayout``'s planner clamp (0.45 x clip) on dissolves the editor made.
+
+    The handles restored for an NLE dissolve make ``d`` the overlap that reproduces the
+    editor's cut points; clamping ``d`` without trimming the handles would push every later
+    clip late. Any dissolve shorter than both clips is valid (validation's limit), so keep
+    it and ripple V1 again; V2/M1 are then kept inside the (shorter) program.
+    """
+    v1 = plan.track_clips(Track.V1)
+    changed = False
+    for prev, clip in itertools.pairwise(v1):
+        d = wanted.get(clip.id)
+        trans = clip.transition_in
+        if (d is not None and trans.type == "crossfade" and trans.duration_seconds < d - 1e-6
+                and d < min(prev.timeline_duration, clip.timeline_duration) - 1e-3):
+            clip.transition_in = PlanTransition(type="crossfade", duration_seconds=round(d, 4))
+            changed = True
+    if not changed:
+        return []
+    t = 0.0
+    for i, clip in enumerate(v1):
+        overlap = clip.transition_in.duration_seconds if (
+            i and clip.transition_in.type == "crossfade") else 0.0
+        clip.timeline_start_seconds = round(t - overlap, 4)
+        t = clip.timeline_start_seconds + clip.timeline_duration
+    kept: list[PlanClip] = []
+    warnings: list[str] = []
+    for clip in plan.clips:
+        if clip.track != Track.V1 and clip.timeline_start_seconds >= t - 0.25:
+            warnings.append(f"{clip.id} removed: it started after the new program end")
+            continue  # relayout's rule: nothing may start in the last 0.25 s
+        if clip.track != Track.V1 and clip.timeline_end_seconds > t + 1e-6:
+            warnings.append(f"{clip.id} shortened to end with the program")
+            clip.source_end_seconds = round(
+                clip.source_start_seconds + (t - clip.timeline_start_seconds) * clip.speed, 4)
+            clip.fade_out_seconds = min(clip.fade_out_seconds, clip.timeline_duration)
+        kept.append(clip)
+    plan.clips = kept
+    return warnings
 
 
 def _enrich(ws: Workspace, original: EditPlan, draft: EditPlan, diff: PlanDiff) -> None:
@@ -741,5 +796,13 @@ def import_edited_timeline(ws: Workspace, original: EditPlan, path: Path, *,
     diff.summary = render_summary(diff)
     events = events_from_diff(ws, original, diff, source="nle_reimport", explanation=explanation)
     if persist:
+        # Re-importing the same edit must not count the same feedback twice.
+        previous = identical_revision(ws, original, revised, events, planner="nle_reimport")
+        if previous is not None:
+            prior, prior_events = previous
+            diff.revised_plan_id = prior.id  # the unsaved duplicate's id would name nothing
+            diff.summary = render_summary(diff)
+            return ReimportResult(prior, diff, prior_events, [
+                *warnings, f"{ALREADY_APPLIED} {prior.id}; nothing new was recorded"])
         persist_revision(ws, revised, events)
     return ReimportResult(revised, diff, events, warnings)

@@ -19,8 +19,8 @@ from ai_video_editor.domain.plan import EditPlan, Track
 from ai_video_editor.evaluation.harness import (
     CONDITIONS,
     MIN_N_FOR_CI,
-    condition_of,
     insufficient,
+    plan_condition,
 )
 from ai_video_editor.storage.records import RatingRecord
 from ai_video_editor.workspace import Workspace
@@ -157,7 +157,7 @@ def record_rating(
     record = RatingRecord(
         id=new_id("rating"),
         edit_plan_id=plan.id,
-        condition=condition_of(plan.planner.conditions),
+        condition=plan_condition(plan),
         rater=data.rater,
         scores=data.scores,
         corrections_needed=data.corrections_needed,

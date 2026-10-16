@@ -38,7 +38,13 @@ optional LLM provider (`AVE_LLM_PROVIDER=none|anthropic|openai_compatible`,
 `AVE_LLM_MODEL`, `AVE_LLM_EFFORT`, `ANTHROPIC_API_KEY`, `AVE_OPENAI_BASE_URL`,
 `AVE_ALLOW_FRAME_UPLOAD`). The defaults send nothing off the machine. Global flags
 `--data-dir` and `--outputs-dir` override the directories per invocation. Files the tool
-writes (renders, exports) must stay inside the outputs directory.
+writes (renders, exports, `--output` of any command) must be files inside the outputs
+directory; the catalog and caches are never valid targets.
+
+A `.env` found in the working directory is untrusted: it may set ordinary values, but
+`AVE_FFMPEG`, `AVE_FFPROBE`, `AVE_LLM_PROVIDER`, `AVE_OPENAI_BASE_URL` and
+`AVE_ALLOW_FRAME_UPLOAD` from it are ignored with a warning. Set those in the real
+environment, point `AVE_ENV_FILE` at a file you trust, or export `AVE_TRUST_DOTENV=true`.
 
 ## Walkthrough
 
@@ -61,8 +67,8 @@ Export from your editor once per reference project (ADR 0001):
 | --- | --- | --- |
 | DaVinci Resolve 18.5+ | `.otio`, or FCP 7 XML | OTIO keeps the most |
 | Premiere Pro | Final Cut Pro XML (`.xml`) | |
-| Final Cut Pro | `.fcpxml` | |
-| Any | CMX 3600 `.edl`, single video track (`--rate` if the frame rate differs) | clip names, not paths; lower mapping confidence |
+| Final Cut Pro | `.fcpxml` | 23.976/29.97/59.94 use a rational frame duration; other rates Final Cut has no format for are refused |
+| Any | CMX 3600 `.edl`, single video track (`--rate` if the frame rate differs) | clip names, not paths; lower mapping confidence; `FCM` header (drop-frame at 29.97/59.94) |
 
 Imports map each timeline clip to catalogued source media and report the match method,
 confidence and unmapped clips; effects OTIO cannot represent are listed as warnings.

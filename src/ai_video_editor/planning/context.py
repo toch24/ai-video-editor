@@ -69,6 +69,9 @@ def _even(x: float) -> int:
 
 
 REJECTED_PENALTY = 0.3
+# A visual candidate keeping at least this much un-rejected material is not penalised
+# as a whole (a long take); best_window avoids the rejected window instead.
+REJECT_KEEP_REMAINDER = 10.0
 _NEGATIVE = (FeedbackType.REJECT, FeedbackType.REPLACE)  # REPLACE: the replaced-out clip
 _POSITIVE = (FeedbackType.KEEP, FeedbackType.ADD, FeedbackType.TRIM, FeedbackType.REPLACE)
 
@@ -76,15 +79,18 @@ _POSITIVE = (FeedbackType.KEEP, FeedbackType.ADD, FeedbackType.TRIM, FeedbackTyp
 def penalise_rejected(ws: Workspace, project: Project, ranked: list[Candidate]) -> int:
     """Down-weight candidates the user removed from earlier plans of this project.
 
-    A candidate matches a rejected clip by candidate id, or by the same asset with an
-    overlapping source range. A later keep/add of the same material lifts the penalty.
+    A candidate matches a rejected clip by the same asset with an overlapping source
+    range. Candidate ids are not enough on their own: speech ids are positional and shift
+    when a transcript is redone. A later keep/add of the same material lifts the penalty.
     Scores are multiplied (not zeroed) so the planner can still use the material when
-    nothing better exists. Sorts ``ranked`` in place and returns how many were penalised.
+    nothing better exists. A long visual take keeps its score and only records the
+    rejected window, so the rest of it stays usable. Sorts ``ranked`` in place and returns
+    how many were penalised.
     """
     plan_ids = [p.id for p in ws.repo.list(EditPlan, project_id=project.id)]
     events = sorted(ws.repo.list(FeedbackEvent, edit_plan_id=plan_ids),
                     key=lambda e: e.created_at)
-    latest: dict[tuple[str, str | None, float, float], bool] = {}  # material -> rejected?
+    latest: dict[tuple[str, float, float], bool] = {}  # material -> rejected?
     for e in events:
         decisions = []
         if e.event_type in _NEGATIVE and e.original_decision:
@@ -92,8 +98,7 @@ def penalise_rejected(ws: Workspace, project: Project, ranked: list[Candidate]) 
         if e.event_type in _POSITIVE and e.revised_decision:
             decisions.append((e.revised_decision, False))
         for d, negative in decisions:
-            key = (d["media_asset_id"], d.get("candidate_id"), d["source_start_seconds"],
-                   d["source_end_seconds"])
+            key = (d["media_asset_id"], d["source_start_seconds"], d["source_end_seconds"])
             for other in [k for k in latest if _same_material(k, key)]:
                 del latest[other]
             latest[key] = negative
@@ -102,20 +107,46 @@ def penalise_rejected(ws: Workspace, project: Project, ranked: list[Candidate]) 
         return 0
     count = 0
     for c in ranked:
-        key = (c.media_asset_id, c.id, c.source_start, c.source_end)
-        if any(_same_material(key, r) for r in rejected):
-            c.score *= REJECTED_PENALTY
-            c.explanation += "; rejected in an earlier revision"
-            count += 1
+        key = (c.media_asset_id, c.source_start, c.source_end)
+        hits = [(max(r[1], c.source_start), min(r[2], c.source_end))
+                for r in rejected if _same_material(key, r)]
+        if not hits:
+            continue
+        c.rejected_ranges = sorted(hits)
+        if c.kind == "visual" and _longest_free(c, c.rejected_ranges) >= REJECT_KEEP_REMAINDER:
+            c.explanation += "; avoids a window rejected in an earlier revision"
+            continue
+        c.score *= REJECTED_PENALTY
+        c.explanation += "; rejected in an earlier revision"
+        count += 1
     ranked.sort(key=lambda c: (-c.score, c.order_key))
     return count
 
 
-def _same_material(a: tuple[str, str | None, float, float],
-                   b: tuple[str, str | None, float, float]) -> bool:
-    if a[1] is not None and a[1] == b[1]:
-        return True
-    return a[0] == b[0] and min(a[3], b[3]) - max(a[2], b[2]) > 0.05
+def _longest_free(c: Candidate, ranges: list[tuple[float, float]]) -> float:
+    """Longest stretch of the candidate outside the (sorted) rejected ranges."""
+    best, cursor = 0.0, c.source_start
+    for a, b in ranges:
+        best = max(best, a - cursor)
+        cursor = max(cursor, b)
+    return max(best, c.source_end - cursor)
+
+
+def _same_material(a: tuple[str, float, float], b: tuple[str, float, float]) -> bool:
+    return a[0] == b[0] and min(a[2], b[2]) - max(a[1], b[1]) > 0.05
+
+
+def _without_excluded_feedback(ws: Workspace, examples: list[EditExample],
+                               project_ids: set[str]) -> list[EditExample]:
+    """Drop feedback examples recorded on plans of the given projects."""
+    event_ids = sorted({e.feedback_event_id for e in examples if e.feedback_event_id})
+    if not project_ids or not event_ids:
+        return examples
+    events = ws.repo.list(FeedbackEvent, id=event_ids)
+    plans = {p.id: p.project_id for p in ws.repo.list(
+        EditPlan, id=sorted({e.edit_plan_id for e in events}))}
+    excluded = {e.id for e in events if plans.get(e.edit_plan_id) in project_ids}
+    return [e for e in examples if e.feedback_event_id not in excluded]
 
 
 def pick_profile(ws: Workspace, project: Project) -> CreatorProfile | None:
@@ -190,10 +221,14 @@ class PlanningContext:
         pool = CandidatePool(ws, project, asset_ids=request.include_asset_ids or None,
                              exclude_asset_ids=request.exclude_asset_ids or None)
         examples = load_examples(ws, profile) if (profile and request.use_examples) else []
+        excluded = set(request.feedback_exclude_project_ids)
         if not request.use_feedback:
             examples = [e for e in examples if e.provenance != Provenance.FEEDBACK]
+        else:
+            examples = _without_excluded_feedback(ws, examples, excluded)
         ranked = Ranker(ws, pool, examples=examples).rank(request.instructions)
-        penalised = penalise_rejected(ws, project, ranked) if request.use_feedback else 0
+        penalised = (penalise_rejected(ws, project, ranked)
+                     if request.use_feedback and project.id not in excluded else 0)
         ctx = cls(ws=ws, request=request, project=project, profile=profile, stats=stats,
                   prefs=prefs, adjustments=adjustments, pool=pool, ranked=ranked, music=[],
                   examples=examples)

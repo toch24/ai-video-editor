@@ -32,11 +32,13 @@ from ai_video_editor.retrieval.candidates import CandidatePool
 from ai_video_editor.style.features import ProjectNorms, shot_features
 from ai_video_editor.workspace import Workspace
 
+ALREADY_APPLIED = "these corrections were already applied as revision"
 MIN_TRANSITION = 0.04  # shorter crossfades/dips are dropped to a cut, as in the compiler
 
 
 class _Op(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # NaN/inf would only fail later, deep inside PlanClip; refuse them at the edge.
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     note: str | None = None
 
 
@@ -108,7 +110,7 @@ Operation = Annotated[
 
 
 class CorrectionSet(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     plan_id: str
     operations: list[Operation]
@@ -375,7 +377,8 @@ def apply_corrections(ws: Workspace, plan: EditPlan, operations: list[Any], *,
     """Apply operations to a copy of ``plan``; persist the revision, events and examples.
 
     The original plan is never modified. Nothing is saved when any operation fails or
-    the revision does not validate.
+    the revision does not validate. Re-applying the same operations to the same plan is
+    idempotent: the earlier identical revision and its events are returned, not saved again.
     """
     if not operations:
         raise EditorError("no corrections given")
@@ -385,29 +388,86 @@ def apply_corrections(ws: Workspace, plan: EditPlan, operations: list[Any], *,
     revised = applier.plan
     by_id = {c.id: c for c in revised.clips}
     warnings = relayout(revised, [by_id[i] for i in applier.v1_order])
+    events = _final_events(plan, applier, revised, warnings)
     finalize_revision(
         ws, plan, revised, planner="revision",
         note=f"revision of {plan.id}: {len(operations)} correction(s)"
         + (f" — {explanation}" if explanation else ""), warnings=warnings)
-    final = {c.id: c for c in revised.clips}
-    v1_final = [c.id for c in revised.track_clips(Track.V1)]
-    for event in applier.events:
+    for event in events:
         event.revised_plan_id = revised.id
-        # Record where the clip finally landed (positions are only known after relayout).
-        if event.revised_decision is not None and event.clip_id in final:
-            clip = final[event.clip_id]
-            event.revised_decision = {
-                **event.revised_decision,
-                "timeline_start_seconds": clip.timeline_start_seconds,
-                **({"order_index": v1_final.index(clip.id)} if clip.id in v1_final else {}),
-            }
-            if event.original_decision is None:  # added clips: position is now known
-                event.context = event_context(plan, applier.project, event.revised_decision)
         if explanation and not event.explanation:
             event.explanation = explanation
     if persist:
-        persist_revision(ws, revised, applier.events)
-    return revised, applier.events, warnings
+        # Re-applying the same corrections must not count the same feedback twice (it would
+        # inflate learned adjustments and retrieval evidence), so an identical earlier
+        # revision is returned instead of saving a duplicate.
+        previous = identical_revision(ws, plan, revised, events)
+        if previous is not None:
+            prior, prior_events = previous
+            return prior, prior_events, [
+                *prior.warnings,
+                f"{ALREADY_APPLIED} {prior.id}; nothing new was recorded"]
+        persist_revision(ws, revised, events)
+    return revised, events, warnings
+
+
+def _final_events(plan: EditPlan, applier: _Applier, revised: EditPlan,
+                  warnings: list[str]) -> list[FeedbackEvent]:
+    """Events describing what the saved revision actually contains.
+
+    Operations are recorded as they are applied, but relayout can still drop a transition,
+    clamp it, or remove a cutaway that now starts after the program end, and later
+    operations can change a clip an earlier one recorded. Learning from a change that never
+    reached the plan would bias preferences, so each revised decision is rebuilt from the
+    final clip and events whose change did not survive are dropped.
+    """
+    final = {c.id: c for c in revised.clips}
+    v1_final = [c.id for c in revised.track_clips(Track.V1)]
+    out: list[FeedbackEvent] = []
+    for event in applier.events:
+        if event.revised_decision is None:  # reject, approve: nothing to rebuild
+            out.append(event)
+            continue
+        clip = final.get(event.clip_id or "")
+        if clip is None:
+            warnings.append(f"{event.event_type.value} on {event.clip_id} not recorded as "
+                            "feedback: the clip is not in the revised plan")
+            continue
+        decision = clip.model_dump(mode="json")
+        if clip.id in v1_final:
+            decision["order_index"] = v1_final.index(clip.id)
+        if (event.event_type == FeedbackType.TRANSITION and event.original_decision
+                and decision["transition_in"] == event.original_decision["transition_in"]):
+            warnings.append(f"transition on {clip.id} not recorded as feedback: the revised "
+                            "plan keeps the original transition")
+            continue
+        event.revised_decision = decision
+        if event.original_decision is None:  # added clips: position is now known
+            event.context = event_context(plan, applier.project, decision)
+        out.append(event)
+    return out
+
+
+def _event_key(e: FeedbackEvent) -> str:
+    return json.dumps([e.event_type.value, e.clip_id, e.original_decision,
+                       e.revised_decision, e.explanation], sort_keys=True, default=str)
+
+
+def identical_revision(ws: Workspace, original: EditPlan, revised: EditPlan,
+                       events: list[FeedbackEvent], *, planner: str = "revision"
+                       ) -> tuple[EditPlan, list[FeedbackEvent]] | None:
+    """An earlier ``planner`` revision of ``original`` with the same clips and feedback."""
+    clips = [c.model_dump(mode="json") for c in revised.clips]
+    keys = sorted(_event_key(e) for e in events)
+    recorded = ws.repo.list(FeedbackEvent, edit_plan_id=original.id)
+    for prior in ws.repo.list(EditPlan, parent_plan_id=original.id):
+        if (prior.planner.name != planner or prior.output != revised.output
+                or [c.model_dump(mode="json") for c in prior.clips] != clips):
+            continue
+        prior_events = [e for e in recorded if e.revised_plan_id == prior.id]
+        if sorted(_event_key(e) for e in prior_events) == keys:
+            return prior, prior_events
+    return None
 
 
 def persist_revision(ws: Workspace, revised: EditPlan, events: list[FeedbackEvent]) -> None:

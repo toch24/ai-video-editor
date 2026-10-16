@@ -404,6 +404,8 @@ def profile_list(c: Context, show_all: bool) -> None:
 @pass_ctx
 def profile_prefs(c: Context, name: str, **values: Any) -> None:
     """Set explicit preferences (saved as a new profile version)."""
+    from pydantic import ValidationError
+
     from ai_video_editor.domain.common import new_id, utcnow
     from ai_video_editor.domain.profile import ExplicitPreferences
     from ai_video_editor.style.profile_builder import latest_profile
@@ -419,9 +421,13 @@ def profile_prefs(c: Context, name: str, **values: Any) -> None:
         if value is None or value == ():
             continue
         data[mapping.get(key, key)] = list(value) if isinstance(value, tuple) else value
+    try:
+        prefs = ExplicitPreferences.model_validate(data)
+    except ValidationError as exc:
+        raise EditorError(f"invalid preference: {exc}") from exc
     new = prof.model_copy(update={
         "id": new_id("prof"), "version": prof.version + 1, "parent_profile_id": prof.id,
-        "explicit_preferences": ExplicitPreferences.model_validate(data),
+        "explicit_preferences": prefs,
         "updated_at": utcnow(),
     })
     c.ws.repo.save(new)
@@ -580,10 +586,18 @@ def plan_list(c: Context, project_ref: str) -> None:
 def plan_validate(c: Context, ref: str) -> None:
     """Validate a stored plan id or a plan JSON file."""
     from ai_video_editor.domain.plan import EditPlan
+    from ai_video_editor.errors import PlanValidationError
     from ai_video_editor.planning.service import load_plan_file, plan_profile
     from ai_video_editor.planning.validation import validate_plan
 
-    p = load_plan_file(Path(ref)) if Path(ref).is_file() else c.ws.repo.get(EditPlan, ref)
+    try:
+        p = load_plan_file(Path(ref)) if Path(ref).is_file() else c.ws.repo.get(EditPlan, ref)
+    except PlanValidationError as exc:  # unreadable or off-schema file: list each problem
+        click.echo(f"error: {exc}" if not exc.errors else f"invalid plan file {ref}")
+        for e in exc.errors:
+            click.echo(f"error: {e}")
+        click.echo("invalid")
+        raise SystemExit(1) from exc
     report = validate_plan(c.ws, p, profile=plan_profile(c.ws, p))
     for e in report.errors:
         click.echo(f"error: {e}")

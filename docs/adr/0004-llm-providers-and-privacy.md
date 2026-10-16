@@ -70,7 +70,11 @@ cannot read images, and refuses for a non-local provider unless
 `AVE_ALLOW_FRAME_UPLOAD=true`. The default is false. Planning never sends frames.
 
 Credentials are read from the environment/`.env` as secrets (`SecretStr`), and `.env` is
-not part of the repository.
+not part of the repository. A `.env` picked up from the working directory is not trusted
+to change what runs or where data goes: `AVE_FFMPEG`, `AVE_FFPROBE`, `AVE_LLM_PROVIDER`,
+`AVE_OPENAI_BASE_URL` and `AVE_ALLOW_FRAME_UPLOAD` from it are ignored with a warning
+unless `AVE_TRUST_DOTENV=true` is set in the real environment or `AVE_ENV_FILE` names the
+file. Loopback model servers are contacted without any HTTP proxy.
 
 ### Reproducibility
 

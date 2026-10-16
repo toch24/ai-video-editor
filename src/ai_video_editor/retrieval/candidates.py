@@ -63,6 +63,8 @@ class Candidate:
     dhash: str | None = None
     embedding: np.ndarray | None = None
     sentences: list[tuple[float, float]] = field(default_factory=list)
+    # Source ranges the user rejected in earlier revisions; best_window steers around them.
+    rejected_ranges: list[tuple[float, float]] = field(default_factory=list)
     components: dict[str, float] = field(default_factory=dict)
     score: float = 0.0
     evidence: list[str] = field(default_factory=list)
@@ -253,6 +255,9 @@ class CandidatePool:
                     score += float(s[inside].mean()) - 4.0 * float(motion[inside].std())
             prior = 0.5 if offset_prior is None else offset_prior
             score -= 0.5 * abs((start - cand.source_start) / max(slack, 1e-6) - prior)
+            if any(min(start + length, b) - max(start, a) > 0.05
+                   for a, b in cand.rejected_ranges):
+                score -= 100.0  # only if every window touches rejected material
             if score > best_score:
                 best_start, best_score = start, score
         return best_start, best_start + length
@@ -302,18 +307,52 @@ def _feature_matrix(rows: list[dict[str, float]]) -> np.ndarray:
     return m * scale
 
 
+def _masked_similarity(ma: np.ndarray, mb: np.ndarray) -> np.ndarray:
+    """exp(-RMS distance) between scaled feature rows; NaN marks a missing feature."""
+    diff = ma[:, None, :] - mb[None, :, :]
+    valid = ~np.isnan(diff)
+    count = valid.sum(axis=2)
+    np.square(diff, out=diff)
+    diff[~valid] = 0.0
+    sq = diff.sum(axis=2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dist = np.sqrt(sq / np.maximum(count, 1))
+    return np.where(count > 0, np.exp(-dist), 0.0)
+
+
 def similarity_matrix(a: list[dict[str, float]], b: list[dict[str, float]]) -> np.ndarray:
     """exp(-RMS distance over shared features); 0 where nothing is shared."""
     if not a or not b:
         return np.zeros((len(a), len(b)))
-    ma, mb = _feature_matrix(a), _feature_matrix(b)
-    diff = ma[:, None, :] - mb[None, :, :]
-    valid = ~np.isnan(diff)
-    sq = np.where(valid, diff**2, 0.0).sum(axis=2)
-    count = valid.sum(axis=2)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        dist = np.sqrt(sq / np.maximum(count, 1))
-    return np.where(count > 0, np.exp(-dist), 0.0)
+    return _masked_similarity(_feature_matrix(a), _feature_matrix(b))
+
+
+# Candidate rows per block: the (rows x examples x features) temporaries stay ~10s of MB
+# even with tens of thousands of (negative) examples.
+_PREF_CHUNK_ELEMENTS = 1_500_000
+
+
+@dataclass
+class _ExampleSet:
+    """Examples prepared once for blockwise similarity against candidates."""
+
+    ids: list[str]
+    features: np.ndarray  # (m, n_features), scaled, NaN = missing
+    speech: np.ndarray  # (m,) bool
+    emb_cols: np.ndarray  # indices of examples that have an embedding
+    emb: np.ndarray | None  # (len(emb_cols), dim)
+
+    def block(self, feats: np.ndarray, speech: np.ndarray, emb_rows: np.ndarray,
+              emb: np.ndarray | None) -> np.ndarray:
+        s = _masked_similarity(feats, self.features)
+        # Blend in visual-embedding similarity where both sides have one.
+        if emb is not None and self.emb is not None and emb_rows.size and self.emb_cols.size:
+            cos = emb @ self.emb.T
+            rows, cols = np.ix_(emb_rows, self.emb_cols)
+            s[rows, cols] = 0.5 * s[rows, cols] + 0.5 * (cos + 1) / 2
+        # Compare like with like: speech units with speech examples, pictures with pictures.
+        s[speech[:, None] != self.speech[None, :]] *= 0.5
+        return s
 
 
 class Ranker:
@@ -337,41 +376,49 @@ class Ranker:
                 out[shot.id] = emb
         return out
 
+    def _example_set(self, examples: list[EditExample]) -> _ExampleSet:
+        cols = [j for j, e in enumerate(examples)
+                if self._example_embeddings.get(e.shot_id or "") is not None]
+        emb = (np.stack([self._example_embeddings[examples[j].shot_id or ""] for j in cols])
+               if cols else None)
+        return _ExampleSet(
+            ids=[e.id for e in examples],
+            features=_feature_matrix([e.features for e in examples]),
+            speech=np.array([e.category == "speech" for e in examples], dtype=bool),
+            emb_cols=np.asarray(cols, dtype=int), emb=emb)
+
     def _preference(self, cands: list[Candidate]) -> tuple[np.ndarray, list[list[str]]]:
         n = len(cands)
         if not self.positives:
             return np.full(n, np.nan), [[] for _ in cands]
-
-        def sims(examples: list[EditExample]) -> np.ndarray:
-            s = similarity_matrix([c.features for c in cands], [e.features for e in examples])
-            # Blend in visual-embedding similarity where both sides have one.
-            for j, e in enumerate(examples):
-                emb = self._example_embeddings.get(e.shot_id or "")
-                if emb is None:
-                    continue
-                for i, c in enumerate(cands):
-                    if c.embedding is not None:
-                        cos = float(np.dot(c.embedding, emb))
-                        s[i, j] = 0.5 * s[i, j] + 0.5 * (cos + 1) / 2
-            # Compare like with like: speech units with speech examples, pictures with pictures.
-            for j, e in enumerate(examples):
-                for i, c in enumerate(cands):
-                    if (c.kind == "speech") != (e.category == "speech"):
-                        s[i, j] *= 0.5
-            return s
-
-        pos = sims(self.positives)
-        k = min(self.k, pos.shape[1])
-        top_idx = np.argsort(-pos, axis=1)[:, :k]
-        pos_score = np.take_along_axis(pos, top_idx, axis=1).mean(axis=1)
-        evidence = [[self.positives[j].id for j in row[:3]] for row in top_idx]
-        if self.negatives:
-            neg = sims(self.negatives)
-            kn = min(self.k, neg.shape[1])
-            neg_score = -np.sort(-neg, axis=1)[:, :kn].mean(axis=1)
-            pref = np.clip(0.5 + (pos_score - neg_score), 0.0, 1.0)
-        else:
-            pref = pos_score
+        pos_set = self._example_set(self.positives)
+        neg_set = self._example_set(self.negatives) if self.negatives else None
+        feats = _feature_matrix([c.features for c in cands])
+        speech = np.array([c.kind == "speech" for c in cands], dtype=bool)
+        has_emb = np.array([c.embedding is not None for c in cands], dtype=bool)
+        widest = max(len(self.positives), len(self.negatives), 1) * len(FEATURE_NAMES)
+        chunk = max(1, _PREF_CHUNK_ELEMENTS // widest)
+        pref = np.empty(n)
+        evidence: list[list[str]] = []
+        # Rows are independent, so blockwise results equal the dense computation exactly;
+        # only the per-row top-k survives each block.
+        for lo in range(0, n, chunk):
+            hi = min(n, lo + chunk)
+            emb_rows = np.flatnonzero(has_emb[lo:hi])
+            embs = [e for c in cands[lo:hi] if (e := c.embedding) is not None]
+            emb = np.stack(embs) if embs else None
+            pos = pos_set.block(feats[lo:hi], speech[lo:hi], emb_rows, emb)
+            k = min(self.k, pos.shape[1])
+            top_idx = np.argsort(-pos, axis=1)[:, :k]
+            pos_score = np.take_along_axis(pos, top_idx, axis=1).mean(axis=1)
+            evidence += [[pos_set.ids[j] for j in row[:3]] for row in top_idx]
+            if neg_set is not None:
+                neg = neg_set.block(feats[lo:hi], speech[lo:hi], emb_rows, emb)
+                kn = min(self.k, neg.shape[1])
+                neg_score = -np.sort(-neg, axis=1)[:, :kn].mean(axis=1)
+                pref[lo:hi] = np.clip(0.5 + (pos_score - neg_score), 0.0, 1.0)
+            else:
+                pref[lo:hi] = pos_score
         return pref, evidence
 
     def rank(self, query: str | None = None, *, weights: dict[str, float] | None = None

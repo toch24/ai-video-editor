@@ -244,7 +244,13 @@ def test_replaying_a_corrections_file_is_deterministic(ws, tmp_path: Path) -> No
     path.write_text(json.dumps(doc), encoding="utf-8")
     corrections = CorrectionSet.load(path)
     one, events1, warn1 = apply_correction_set(ws, fx.plan, corrections)
-    two, events2, warn2 = apply_correction_set(ws, fx.plan, CorrectionSet.load(path))
+    # Replaying (unsaved) gives the same clips and events; replaying for real is
+    # idempotent and returns the stored revision instead of duplicating its feedback.
+    two, events2, warn2 = apply_correction_set(ws, fx.plan, CorrectionSet.load(path),
+                                               persist=False)
+    same, events3, warn3 = apply_correction_set(ws, fx.plan, CorrectionSet.load(path))
+    assert same.id == one.id and [e.id for e in events3] == [e.id for e in events1]
+    assert any("already applied" in w for w in warn3)
 
     assert one.id != two.id
     assert [c.model_dump() for c in one.clips] == [c.model_dump() for c in two.clips]
@@ -259,7 +265,8 @@ def test_replaying_a_corrections_file_is_deterministic(ws, tmp_path: Path) -> No
     assert [e.revised_decision for e in events1] == [e.revised_decision for e in events2]
     assert all(e.source == "corrections_file" for e in events1)
     assert all(e.explanation == "tighter middle" for e in events1)
-    assert len(ws.repo.list(EditPlan, project_id=fx.project.id)) == 3
+    assert len(ws.repo.list(EditPlan, project_id=fx.project.id)) == 2
+    assert len(ws.repo.list(FeedbackEvent, edit_plan_id=fx.plan.id)) == len(events1)
     assert ws.repo.get(EditPlan, fx.plan.id) == fx.plan
 
     # A revision of a revision gets the next free id, never a duplicate.

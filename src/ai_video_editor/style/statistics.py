@@ -166,18 +166,47 @@ def _union_length(intervals: list[tuple[float, float]]) -> float:
     return total
 
 
+def _tied_pairs(*keys: np.ndarray) -> int:
+    _, counts = np.unique(np.stack(keys, axis=1), axis=0, return_counts=True)
+    return int((counts * (counts - 1) // 2).sum())
+
+
 def kendall_tau(order_a: list[float], order_b: list[float]) -> float | None:
+    """(concordant - discordant) / (concordant + discordant); pairs tied on either side
+    count as neither. O(n log n): n x n sign matrices do not fit for long timelines."""
     a, b = np.asarray(order_a, dtype=float), np.asarray(order_b, dtype=float)
     n = a.size
     if n < 3:
         return None
-    da = np.sign(a[:, None] - a[None, :])
-    db = np.sign(b[:, None] - b[None, :])
-    iu = np.triu_indices(n, 1)
-    prod = (da * db)[iu]
-    concordant, discordant = float((prod > 0).sum()), float((prod < 0).sum())
-    total = concordant + discordant
-    return (concordant - discordant) / total if total else None
+    total = n * (n - 1) // 2 - _tied_pairs(a) - _tied_pairs(b) + _tied_pairs(a, b)
+    if total <= 0:
+        return None
+    # Sorted by (a, b), a discordant pair is a strict inversion of b; count with a
+    # Fenwick tree over b's ranks.
+    order = np.lexsort((b, a))
+    ranks = np.unique(b, return_inverse=True)[1][order] + 1
+    tree = [0] * (n + 1)  # ranks are 1..n at most
+    discordant = 0
+    for seen, r in enumerate(ranks.tolist()):
+        not_above, i = 0, r
+        while i > 0:
+            not_above += tree[i]
+            i -= i & -i
+        discordant += seen - not_above
+        i = r
+        while i < len(tree):
+            tree[i] += 1
+            i += i & -i
+    concordant = total - discordant
+    return (concordant - discordant) / total
+
+
+def nearest_distance(points: np.ndarray, sorted_ref: np.ndarray) -> np.ndarray:
+    """Distance from each point to the nearest value of a sorted, non-empty array."""
+    idx = np.searchsorted(sorted_ref, points)
+    left = sorted_ref[np.clip(idx - 1, 0, sorted_ref.size - 1)]
+    right = sorted_ref[np.clip(idx, 0, sorted_ref.size - 1)]
+    return np.minimum(np.abs(points - left), np.abs(points - right))
 
 
 def section_of(position: float) -> str:
@@ -201,7 +230,7 @@ def music_beats_on_timeline(ctx: TimelineContext) -> tuple[list[float], list[tup
         render = ctx.assets.get(ctx.timeline.render_asset_id or "")
         features = ctx.audio.get(render.id) if render else None
         if features and features.beat_times:
-            beats = list(features.beat_times)
+            beats = sorted(features.beat_times)  # nearest_distance needs sorted beats
             covered = [(0.0, ctx.program_duration)]
         return beats, covered
     for d in ctx.audio_decisions:
@@ -412,13 +441,13 @@ def _music_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Pr
         if not cuts:
             continue
         sources += 1
-        dist = np.min(np.abs(np.asarray(cuts)[:, None] - beat_arr[None, :]), axis=1)
+        dist = nearest_distance(np.asarray(cuts), beat_arr)  # beats are sorted
         aligned += int((dist <= BEAT_TOLERANCE).sum())
         cuts_total += len(cuts)
         lo = min(a for a, _ in covered)
         hi = max(b for _, b in covered)
         samples = rng.uniform(lo, hi, 4000)
-        sample_dist = np.min(np.abs(samples[:, None] - beat_arr[None, :]), axis=1)
+        sample_dist = nearest_distance(samples, beat_arr)
         chance_weighted += float((sample_dist <= BEAT_TOLERANCE).mean()) * len(cuts)
         for d in ctx.v1:
             if any(a <= d.timeline_start_seconds and d.timeline_end_seconds <= b

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import click
 
 from ai_video_editor.cli import Context, pass_ctx
+from ai_video_editor.errors import PlanValidationError
 from ai_video_editor.timeline.export import EXPORT_FORMATS, FORMAT_INFO, export_plan
+
+SAFE_PLAN_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class _ExportGroup(click.Group):
@@ -41,10 +45,21 @@ def export_group(ctx: click.Context) -> None:
 def export_run(c: Context, plan_id: str, fmt: str, output: Path | None) -> None:
     """Write PLAN_ID (a stored plan id or a plan JSON file) as an NLE timeline."""
     from ai_video_editor.domain.plan import EditPlan
-    from ai_video_editor.planning.service import load_plan_file
+    from ai_video_editor.planning.service import load_plan_file, plan_profile
+    from ai_video_editor.planning.validation import validate_plan
 
     plan = load_plan_file(Path(plan_id)) if Path(plan_id).is_file() \
         else c.ws.repo.get(EditPlan, plan_id)
+    # A plan file is untrusted input: its id names output files and its clips name media,
+    # so it must pass the same catalog/project/roots checks as a render before anything
+    # is written.
+    if not SAFE_PLAN_ID.fullmatch(plan.id):
+        raise PlanValidationError(f"plan id '{plan.id}' may only contain letters, digits, "
+                                  "'_' and '-'")
+    report = validate_plan(c.ws, plan, profile=plan_profile(c.ws, plan))
+    if not report.ok:
+        raise PlanValidationError(f"plan {plan.id} is invalid: " + "; ".join(report.errors),
+                                  report.errors)
     path, warnings = export_plan(c.ws, plan, fmt, output)
     click.echo(f"exported {path}")
     for w in warnings:
