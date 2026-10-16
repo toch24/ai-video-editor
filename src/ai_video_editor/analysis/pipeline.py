@@ -59,6 +59,7 @@ def params_hash(stage: str, ws: Workspace, asset: MediaAsset) -> str:
         params |= {
             "segmenter": s.segmenter, "threshold": s.scene_threshold,
             "min": s.min_shot_seconds, "max": s.max_segment_seconds,
+            "split": asset.role != MediaRole.REFERENCE_RENDER,
         }
     elif stage == "visual":
         params |= {"fps": s.visual_sample_fps, "width": s.frame_width, "n": s.frames_per_shot,
@@ -170,7 +171,8 @@ class AnalysisPipeline:
     def _stage_segments(self, asset: MediaAsset, path: Path) -> StageResult:
         assert asset.duration_seconds is not None
         segments, method = segment_media(
-            self.ws.ffmpeg, path, asset.duration_seconds, self.ws.settings
+            self.ws.ffmpeg, path, asset.duration_seconds, self.ws.settings,
+            split_long=asset.role != MediaRole.REFERENCE_RENDER,
         )
         shots = [
             Shot(

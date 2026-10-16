@@ -217,6 +217,245 @@ def shots(c: Context, project_ref: str, asset_id: str | None, as_json: bool) -> 
                    f"{qtxt} {speech}  {(s.transcript_text or '')[:60]}")
 
 
+# ---------------------------------------------------------------------- timelines
+
+
+@cli.group()
+def timeline() -> None:
+    """Import and inspect reference timelines."""
+
+
+@timeline.command("inspect")
+@click.argument("path", type=click.Path(exists=True, path_type=Path))
+@click.option("--rate", type=float, help="Frame rate (required for EDL).")
+@click.option("--sequence", help="Sequence name when the file has several.")
+def timeline_inspect(path: Path, rate: float | None, sequence: str | None) -> None:
+    """Report what a timeline file contains without importing it."""
+    from ai_video_editor.timeline.importer import inspect_timeline
+
+    echo_json(inspect_timeline(path, rate=rate, sequence=sequence))
+
+
+@timeline.command("import")
+@click.argument("project_ref")
+@click.argument("path", type=click.Path(exists=True, path_type=Path))
+@click.option("--rate", type=float, help="Frame rate for EDL (default: footage frame rate).")
+@click.option("--sequence")
+@click.option("--render", "render_asset_id", help="Asset id of this edit's final render.")
+@pass_ctx
+def timeline_import(c: Context, project_ref: str, path: Path, rate: float | None,
+                    sequence: str | None, render_asset_id: str | None) -> None:
+    """Import an editor timeline (.otio, FCP7 .xml, .fcpxml, .edl) as a reference edit."""
+    from ai_video_editor.timeline.importer import import_timeline
+
+    proj = c.ws.project(project_ref)
+    report = import_timeline(c.ws, proj, path, rate=rate, sequence=sequence,
+                             render_asset_id=render_asset_id)
+    click.echo(f"imported {report.timeline.id}: {report.summary()}")
+    for warning in report.timeline.warnings:
+        click.echo(f"  warning: {warning}")
+
+
+@timeline.command("add-render")
+@click.argument("project_ref")
+@click.argument("asset_id")
+@pass_ctx
+def timeline_add_render(c: Context, project_ref: str, asset_id: str) -> None:
+    """Use a finished video (role reference_render) as a limited, rendered-only reference."""
+    from ai_video_editor.domain.models import MediaAsset
+    from ai_video_editor.timeline.importer import import_rendered_reference
+
+    proj = c.ws.project(project_ref)
+    report = import_rendered_reference(c.ws, proj, c.ws.repo.get(MediaAsset, asset_id))
+    click.echo(f"imported {report.timeline.id}: {report.summary()}")
+    for warning in report.timeline.warnings:
+        click.echo(f"  warning: {warning}")
+
+
+@timeline.command("list")
+@click.argument("project_ref", required=False)
+@pass_ctx
+def timeline_list(c: Context, project_ref: str | None) -> None:
+    """List reference timelines."""
+    from ai_video_editor.domain.models import ReferenceTimeline
+
+    filters = {"project_id": c.ws.project(project_ref).id} if project_ref else {}
+    for t in c.ws.repo.list(ReferenceTimeline, **filters):
+        click.echo(f"{t.id}  {t.name}  {t.source_format}  {t.provenance.value}  "
+                   f"{t.duration_seconds or 0:.1f}s  {t.import_status.value}")
+
+
+@timeline.command("show")
+@click.argument("timeline_id")
+@click.option("--json", "as_json", is_flag=True)
+@pass_ctx
+def timeline_show(c: Context, timeline_id: str, as_json: bool) -> None:
+    """Show a timeline's edit decisions."""
+    from ai_video_editor.domain.models import EditDecision, ReferenceTimeline
+
+    t = c.ws.repo.get(ReferenceTimeline, timeline_id)
+    decisions = c.ws.repo.list(EditDecision, reference_timeline_id=t.id)
+    if as_json:
+        echo_json({"timeline": t.model_dump(mode="json"),
+                   "decisions": [d.model_dump(mode="json") for d in decisions]})
+        return
+    for d in sorted(decisions, key=lambda d: (d.track_kind.value, d.track_index,
+                                              d.timeline_start_seconds)):
+        trans = d.transition_in.type.value if d.transition_in else "cut"
+        click.echo(
+            f"{d.track_kind.value[0].upper()}{d.track_index} "
+            f"tl {d.timeline_start_seconds:7.2f}-{d.timeline_end_seconds:7.2f}  "
+            f"src {d.source_start_seconds:7.2f}-{d.source_end_seconds:7.2f}  "
+            f"x{d.speed:g} {trans:12} conf={d.mapping_confidence:.2f}  {d.source_name}"
+        )
+
+
+@timeline.command("remove")
+@click.argument("timeline_id")
+@pass_ctx
+def timeline_remove(c: Context, timeline_id: str) -> None:
+    """Delete an imported timeline and its decisions/examples."""
+    from ai_video_editor.timeline.importer import remove_timeline
+
+    remove_timeline(c.ws, timeline_id)
+    click.echo(f"removed {timeline_id}")
+
+
+# ---------------------------------------------------------------------- profiles
+
+
+@cli.group()
+def profile() -> None:
+    """Build and inspect creator profiles."""
+
+
+@profile.command("build")
+@click.argument("name")
+@click.option("--tag", "tags", multiple=True, help="Only use projects with this content tag.")
+@click.option("--timeline", "timeline_ids", multiple=True, help="Use exactly these timelines.")
+@click.option("--exclude", "exclude_ids", multiple=True, help="Leave out these timelines.")
+@pass_ctx
+def profile_build(c: Context, name: str, tags: tuple[str, ...], timeline_ids: tuple[str, ...],
+                  exclude_ids: tuple[str, ...]) -> None:
+    """Compute a new version of a creator profile from reference timelines."""
+    from ai_video_editor.style.profile_builder import build_profile
+    from ai_video_editor.style.report import profile_report
+
+    prof = build_profile(c.ws, name, scope_tags=list(tags), timeline_ids=list(timeline_ids),
+                         exclude_timeline_ids=list(exclude_ids))
+    click.echo(profile_report(prof))
+    click.echo(f"saved {prof.id} (version {prof.version})")
+
+
+@profile.command("show")
+@click.argument("ref")
+@click.option("--json", "as_json", is_flag=True)
+@pass_ctx
+def profile_show(c: Context, ref: str, as_json: bool) -> None:
+    """Show a profile (by id, or the latest version of a name)."""
+    from ai_video_editor.style.profile_builder import resolve_profile
+    from ai_video_editor.style.report import profile_report
+
+    prof = resolve_profile(c.ws, ref)
+    if as_json:
+        echo_json(prof.model_dump(mode="json"))
+    else:
+        click.echo(profile_report(prof))
+
+
+@profile.command("list")
+@pass_ctx
+def profile_list(c: Context) -> None:
+    """List profiles and versions."""
+    from ai_video_editor.domain.profile import CreatorProfile
+
+    for p in c.ws.repo.list(CreatorProfile):
+        driver = p.statistics.inferred_driver.value if p.statistics.inferred_driver else "-"
+        click.echo(f"{p.id}  {p.name} v{p.version}  scope={','.join(p.scope_tags) or 'all'}  "
+                   f"timelines={p.statistics.timelines_analyzed}  driver={driver}")
+
+
+@profile.command("prefs")
+@click.argument("name")
+@click.option("--target-duration", type=float)
+@click.option("--aspect", "aspect_ratio", help="e.g. 16:9, 9:16, 1:1, 2.39:1")
+@click.option("--width", type=int)
+@click.option("--height", type=int)
+@click.option("--fps", type=float)
+@click.option("--fit", type=click.Choice(["crop", "pad"]))
+@click.option("--avoid-transition", "avoid", multiple=True,
+              type=click.Choice(["crossfade", "dip_to_black"]))
+@click.option("--captions/--no-captions", default=None)
+@click.option("--burn-in-captions/--sidecar-captions", default=None)
+@click.option("--loudness", "loudness", type=float, help="Target integrated LUFS.")
+@click.option("--min-shot", type=float)
+@click.option("--max-shot", type=float)
+@click.option("--driver", type=click.Choice(["speech", "music", "visual", "mixed"]))
+@click.option("--ordering", type=click.Choice(["chronological", "source", "script", "free"]))
+@click.option("--notes")
+@pass_ctx
+def profile_prefs(c: Context, name: str, **values: Any) -> None:
+    """Set explicit preferences (saved as a new profile version)."""
+    from ai_video_editor.domain.common import new_id, utcnow
+    from ai_video_editor.domain.profile import ExplicitPreferences
+    from ai_video_editor.style.profile_builder import latest_profile
+
+    prof = latest_profile(c.ws, name)
+    if prof is None:
+        raise EditorError(f"profile '{name}' not found; run 'ave profile build {name}' first")
+    data = prof.explicit_preferences.model_dump()
+    mapping = {"target_duration": "target_duration_seconds", "loudness": "loudness_target_lufs",
+               "min_shot": "min_shot_seconds", "max_shot": "max_shot_seconds",
+               "avoid": "avoid_transitions", "burn_in_captions": "burn_in_captions"}
+    for key, value in values.items():
+        if value is None or value == ():
+            continue
+        data[mapping.get(key, key)] = list(value) if isinstance(value, tuple) else value
+    new = prof.model_copy(update={
+        "id": new_id("prof"), "version": prof.version + 1, "parent_profile_id": prof.id,
+        "explicit_preferences": ExplicitPreferences.model_validate(data),
+        "updated_at": utcnow(),
+    })
+    c.ws.repo.save(new)
+    click.echo(f"saved {new.id} (version {new.version})")
+
+
+# ---------------------------------------------------------------------- search
+
+
+@cli.command()
+@click.argument("project_ref")
+@click.argument("query", required=False, default="")
+@click.option("--profile", "profile_ref", help="Rank with this creator profile's examples.")
+@click.option("--kind", type=click.Choice(["speech", "visual"]))
+@click.option("--limit", type=int, default=15)
+@click.option("--json", "as_json", is_flag=True)
+@pass_ctx
+def search(c: Context, project_ref: str, query: str, profile_ref: str | None, kind: str | None,
+           limit: int, as_json: bool) -> None:
+    """Rank a project's footage by quality, relevance to QUERY and the creator's history."""
+    from ai_video_editor.retrieval.candidates import CandidatePool, Ranker, load_examples
+    from ai_video_editor.style.profile_builder import resolve_profile
+
+    proj = c.ws.project(project_ref)
+    prof = resolve_profile(c.ws, profile_ref) if profile_ref else None
+    pool = CandidatePool(c.ws, proj)
+    ranked = Ranker(c.ws, pool, examples=load_examples(c.ws, prof)).rank(query or None)
+    if kind:
+        ranked = [r for r in ranked if r.kind == kind]
+    ranked = ranked[:limit]
+    if as_json:
+        echo_json([r.summary() for r in ranked])
+        return
+    if not ranked:
+        click.echo("no candidates: ingest footage and run 'ave analyze' first")
+    for r in ranked:
+        snippet = (r.text or r.description)[:70]
+        click.echo(f"{r.score:.3f}  {r.id}  {r.filename} {r.source_start:.1f}-{r.source_end:.1f}s"
+                   f"  [{r.kind}]  {snippet}")
+        click.echo(f"        {r.explanation}")
+
+
 def main() -> None:
     try:
         cli(standalone_mode=False)

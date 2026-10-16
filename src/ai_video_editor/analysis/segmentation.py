@@ -108,9 +108,13 @@ def fixed_windows(duration: float, window: float) -> list[float]:
 
 
 def segment_media(
-    ff: FFmpeg, path: Path, duration: float, settings: Settings
+    ff: FFmpeg, path: Path, duration: float, settings: Settings, *, split_long: bool = True
 ) -> tuple[list[Segment], str]:
-    """Return normalized segments and the method actually used."""
+    """Return normalized segments and the method actually used.
+
+    ``split_long=False`` keeps long segments whole; used for finished renders, where every
+    boundary must be a real cut.
+    """
     method = settings.segmenter
     if method == "auto":
         method = "scenedetect" if has_package("scenedetect") else "ffmpeg"
@@ -131,6 +135,6 @@ def segment_media(
         boundaries_to_segments(cuts, duration),
         duration,
         min_seconds=settings.min_shot_seconds,
-        max_seconds=settings.max_segment_seconds,
+        max_seconds=settings.max_segment_seconds if split_long else 0.0,
     )
     return segments, method

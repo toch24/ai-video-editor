@@ -232,7 +232,8 @@ class ReferenceTimeline(Record):
     project_id: str
     name: str
     source_format: str
-    raw_import_path: str
+    raw_import_path: str  # copy kept under the data dir for reproducible re-imports
+    original_path: str | None = None
     import_status: ImportStatus
     frame_rate: float | None = None
     duration_seconds: float | None = None

@@ -1,0 +1,13 @@
+TITLE: Sample Sequence
+FCM: NON-DROP FRAME
+
+001  A        V     C        01:00:01:00 01:00:03:00 00:00:00:00 00:00:02:00
+* FROM CLIP NAME: a.mp4
+
+002  B        V     C        00:00:02:00 00:00:04:00 00:00:02:00 00:00:04:00
+* FROM CLIP NAME: b.mp4
+
+003  B        V     C        00:00:04:00 00:00:04:00 00:00:04:00 00:00:04:00
+003  C        V     D 010    00:00:01:00 00:00:03:00 00:00:04:00 00:00:06:00
+* FROM CLIP NAME: b.mp4
+* TO CLIP NAME: c.mp4
