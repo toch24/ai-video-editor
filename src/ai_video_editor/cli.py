@@ -121,6 +121,102 @@ def project_list(c: Context, as_json: bool) -> None:
         click.echo(f"{p.id}  {p.name}  tags={tags}  roots={len(p.media_roots)}")
 
 
+# ---------------------------------------------------------------------- ingest / analyze
+
+ROLE_CHOICES = click.Choice(["footage", "music", "reference_render", "other"])
+
+
+@cli.command()
+@click.argument("project_ref")
+@click.argument("target", type=click.Path(exists=True, path_type=Path))
+@click.option("--role", type=ROLE_CHOICES, help="Role for all files (default: by extension).")
+@click.option("--no-recursive", is_flag=True)
+@pass_ctx
+def ingest(c: Context, project_ref: str, target: Path, role: str | None,
+           no_recursive: bool) -> None:
+    """Catalog media files from TARGET (a folder or file) into a project."""
+    from ai_video_editor.domain.models import MediaRole
+    from ai_video_editor.ingest.inventory import ingest_path
+
+    proj = c.ws.project(project_ref)
+    report = ingest_path(
+        c.ws, proj, target, role=MediaRole(role) if role else None, recursive=not no_recursive
+    )
+    for warning in report.warnings:
+        click.echo(f"note: {warning}")
+    for path in report.unreadable:
+        click.echo(f"unreadable: {path}", err=True)
+    for path in report.duplicates:
+        click.echo(f"duplicate: {path}")
+    click.echo(report.summary())
+
+
+@cli.command()
+@click.argument("project_ref")
+@click.option("--json", "as_json", is_flag=True)
+@pass_ctx
+def assets(c: Context, project_ref: str, as_json: bool) -> None:
+    """List catalogued media and analysis status."""
+    proj = c.ws.project(project_ref)
+    items = c.ws.assets(proj.id)
+    if as_json:
+        echo_json([a.model_dump(mode="json") for a in items])
+        return
+    for a in items:
+        stages = " ".join(f"{k}:{v.status.value}" for k, v in a.analysis.items())
+        dur = f"{a.duration_seconds:.1f}s" if a.duration_seconds else "?"
+        click.echo(
+            f"{a.id}  {a.role.value:16} {a.status.value:10} {dur:>8}  {a.filename}  {stages}"
+        )
+
+
+@cli.command()
+@click.argument("project_ref")
+@click.option("--stage", "stages", multiple=True,
+              type=click.Choice(["segments", "visual", "transcript", "audio"]))
+@click.option("--force", is_flag=True, help="Re-run stages even if cached.")
+@click.option("--asset", "asset_ids", multiple=True)
+@pass_ctx
+def analyze(c: Context, project_ref: str, stages: tuple[str, ...], force: bool,
+            asset_ids: tuple[str, ...]) -> None:
+    """Run analysis stages (cached and resumable)."""
+    from ai_video_editor.analysis.pipeline import AnalysisPipeline
+
+    proj = c.ws.project(project_ref)
+    pipeline = AnalysisPipeline(c.ws, progress=lambda m: click.echo(f"  {m}"))
+    report = pipeline.analyze_project(
+        proj, stages=list(stages) or None, force=force, asset_ids=list(asset_ids) or None
+    )
+    for name, errs in report.errors.items():
+        for stage, err in errs.items():
+            click.echo(f"{name} [{stage}]: {err}", err=True)
+    click.echo(", ".join(f"{k}={v}" for k, v in sorted(report.counts().items())) or "nothing to do")
+
+
+@cli.command()
+@click.argument("project_ref")
+@click.option("--asset", "asset_id")
+@click.option("--json", "as_json", is_flag=True)
+@pass_ctx
+def shots(c: Context, project_ref: str, asset_id: str | None, as_json: bool) -> None:
+    """List detected shots."""
+    from ai_video_editor.domain.models import Shot
+
+    proj = c.ws.project(project_ref)
+    items = c.ws.repo.list(Shot, project_id=proj.id)
+    if asset_id:
+        items = [s for s in items if s.media_asset_id == asset_id]
+    if as_json:
+        echo_json([s.model_dump(mode="json") for s in items])
+        return
+    for s in items:
+        q = s.quality
+        qtxt = f"sharp={q.sharpness:.0f} motion={q.motion:.3f}" if q and q.sharpness else ""
+        speech = f"speech={s.speech_ratio:.2f}" if s.speech_ratio is not None else ""
+        click.echo(f"{s.id}  {s.source_start_seconds:8.2f}-{s.source_end_seconds:8.2f}  "
+                   f"{qtxt} {speech}  {(s.transcript_text or '')[:60]}")
+
+
 def main() -> None:
     try:
         cli(standalone_mode=False)
