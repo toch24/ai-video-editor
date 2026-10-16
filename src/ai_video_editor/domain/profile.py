@@ -166,6 +166,7 @@ class ProfileStatistics(BaseModel):
     beats_per_shot: DistStat | None = None
     chronology: Stat | None = None
     jump_cut_rate: Stat | None = None
+    jump_cut_cover_rate: Stat | None = None  # share of jump cuts hidden under a cutaway
     speech_padding_pre: DistStat | None = None
     speech_padding_post: DistStat | None = None
     intro_speech_ratio: Stat | None = None

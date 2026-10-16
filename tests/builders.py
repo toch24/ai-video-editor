@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 from datetime import UTC, datetime, timedelta
 
@@ -80,7 +81,7 @@ class Builder:
                                        contrast=0.2, motion=motion, black_ratio=0.0),
                 speech_ratio=speech_ratio,
                 transcript_text=texts[i] if texts else None,
-                dhash=f"{i:016x}",
+                dhash=hashlib.sha1(f"{asset.id}{i}".encode()).hexdigest()[:16],
             ))
         self.repo.save_many(shots)
         asset.analysis["segments"] = StageResult(status=StageStatus.COMPLETE)

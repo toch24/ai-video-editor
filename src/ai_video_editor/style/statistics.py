@@ -438,8 +438,13 @@ def _music_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Pr
 
 def _order_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Provenance
                  ) -> None:
-    taus, jumps, selectivity = [], [], []
+    taus: list[float] = []
+    jumps: list[float] = []
+    covered_jumps: list[float] = []
+    selectivity: list[float] = []
     for ctx in ctxs:
+        overlay_ranges = [(d.timeline_start_seconds, d.timeline_end_seconds)
+                          for d in ctx.overlays]
         v1 = [d for d in ctx.v1 if ctx.mapped(d) is not None]
         assets = [ctx.assets[d.media_asset_id] for d in v1 if d.media_asset_id]
         use_time = bool(assets) and all(a.creation_time for a in assets)
@@ -449,15 +454,19 @@ def _order_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Pr
         tau = kendall_tau(list(range(len(v1))), [rank[i] for i in range(len(v1))])
         if tau is not None:
             taus.append(tau)
-        pairs = jump = 0
+        pairs = jump = covered = 0
         for a, b in itertools.pairwise(v1):
             pairs += 1
             if (a.media_asset_id == b.media_asset_id
                     and b.source_start_seconds >= a.source_end_seconds - 0.05
                     and b.source_start_seconds - a.source_end_seconds < 30.0):
                 jump += 1
+                t = b.timeline_start_seconds
+                covered += any(lo < t < hi for lo, hi in overlay_ranges)
         if pairs:
             jumps.append(jump / pairs)
+        if jump:
+            covered_jumps.append(covered / jump)
         if ctx.footage_seconds > 0:
             used = sum(d.source_duration for d in ctx.decisions
                        if d.track_kind == TrackKind.VIDEO and (m := ctx.mapped(d)) is not None
@@ -466,6 +475,8 @@ def _order_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Pr
     stats.chronology = _stat(taus, len(taus), prov,
                              note="Kendall tau of timeline order vs capture order")
     stats.jump_cut_rate = _stat(jumps, len(jumps), prov)
+    stats.jump_cut_cover_rate = _stat(covered_jumps, len(covered_jumps), prov,
+                                      note="share of jump cuts covered by a cutaway")
     stats.source_selectivity = _stat(selectivity, len(selectivity), prov,
                                      note="share of available footage used")
 

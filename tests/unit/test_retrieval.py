@@ -114,7 +114,7 @@ def test_alternate_takes_are_deduplicated(ws) -> None:
         b.shots(a, [0, 6], speech_ratio=0.5, sharpness=100.0 + 50 * take)
     other = b.asset(proj, "scene13_take1.mov", 6.0, minutes=9,
                     transcript=[(0.5, 3.0, "Then why did you leave the door open?")])
-    b.shots(other, [0, 6], speech_ratio=0.4)
+    b.shots(other, [0, 6], speech_ratio=0.6)
     pool = CandidatePool(ws, proj)
     ranked = Ranker(ws, pool).rank(None)
     chosen = diverse_top(ranked, 10)

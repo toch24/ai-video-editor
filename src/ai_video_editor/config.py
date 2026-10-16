@@ -45,6 +45,7 @@ class Settings(BaseModel):
     openai_base_url: str | None = None
     openai_api_key: SecretStr | None = None
     llm_timeout_seconds: float = 120.0
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     allow_frame_upload: bool = Field(
         default=False,
         description="Allow sending sampled frames to a non-local vision model.",
@@ -91,6 +92,7 @@ _ENV_MAP: dict[str, str] = {
     "AVE_OPENAI_BASE_URL": "openai_base_url",
     "AVE_OPENAI_API_KEY": "openai_api_key",
     "AVE_LLM_TIMEOUT_SECONDS": "llm_timeout_seconds",
+    "AVE_LLM_EFFORT": "llm_effort",
     "AVE_ALLOW_FRAME_UPLOAD": "allow_frame_upload",
     "AVE_RENDER_CRF": "render_crf",
     "AVE_RENDER_PRESET": "render_preset",

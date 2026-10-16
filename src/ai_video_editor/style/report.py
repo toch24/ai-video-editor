@@ -16,11 +16,11 @@ def _stat(label: str, stat: Stat | None, fmt: str = "{:.2f}") -> str | None:
             f"| {stat.provenance.value} | {stat.confidence.value} |{note}")
 
 
-def _dist(label: str, stat: DistStat | None) -> str | None:
+def _dist(label: str, stat: DistStat | None, unit: str = "s") -> str | None:
     if stat is None:
         return None
     d = stat.distribution
-    return (f"| {label} | median {d.median:.2f}s (p10 {d.p10:.2f}, p90 {d.p90:.2f}) "
+    return (f"| {label} | median {d.median:.2f}{unit} (p10 {d.p10:.2f}, p90 {d.p90:.2f}) "
             f"| n={d.n}, timelines={stat.sources} | {stat.provenance.value} "
             f"| {stat.confidence.value} |")
 
@@ -58,9 +58,10 @@ def profile_report(profile: CreatorProfile) -> str:
         _dist("Lead-in before speech", s.speech_padding_pre),
         _dist("Tail after speech", s.speech_padding_post),
         _stat("Music bed present", s.music_presence),
-        _dist("Beats per shot", s.beats_per_shot),
+        _dist("Beats per shot", s.beats_per_shot, unit=" beats"),
         _stat("Chronological ordering (tau)", s.chronology),
         _stat("Jump-cut rate", s.jump_cut_rate),
+        _stat("Jump cuts covered by cutaways", s.jump_cut_cover_rate),
         _stat("Speed-change rate", s.speed_change_rate),
         _stat("Starts with fade-in", s.starts_with_fade_in),
         _stat("Ends with fade-out", s.ends_with_fade_out),

@@ -456,6 +456,177 @@ def search(c: Context, project_ref: str, query: str, profile_ref: str | None, ki
         click.echo(f"        {r.explanation}")
 
 
+@cli.command()
+@click.argument("project_ref")
+@click.option("--force", is_flag=True)
+@click.option("--limit", type=int, help="Describe at most this many shots.")
+@pass_ctx
+def describe(c: Context, project_ref: str, force: bool, limit: int | None) -> None:
+    """Optional: describe shots with the configured vision-capable model."""
+    from ai_video_editor.analysis.describe import describe_project
+    from ai_video_editor.planning.providers import get_provider
+
+    provider = get_provider(c.settings)
+    if provider is None:
+        raise EditorError("no model configured (AVE_LLM_PROVIDER); descriptions are optional")
+    counts = describe_project(c.ws, c.ws.project(project_ref), provider, force=force,
+                              limit=limit)
+    click.echo(", ".join(f"{k}={v}" for k, v in counts.items()))
+
+
+# ---------------------------------------------------------------------- plans
+
+
+@cli.group()
+def plan() -> None:
+    """Create, inspect and validate edit plans."""
+
+
+@plan.command("create")
+@click.argument("project_ref")
+@click.option("--target", "target", type=float, help="Target duration in seconds.")
+@click.option("--tolerance", type=float, help="Allowed deviation in seconds.")
+@click.option("--aspect", "aspect_ratio", help="16:9, 9:16, 1:1, 4:5, 2.39:1 ...")
+@click.option("--music", "music", multiple=True, help="Music asset id (repeatable, in order).")
+@click.option("--driver", type=click.Choice(["speech", "music", "visual", "mixed"]))
+@click.option("--ordering", type=click.Choice(["chronological", "source", "script", "free"]))
+@click.option("--script", "script_path", type=click.Path(exists=True, path_type=Path),
+              help="Script/outline text: assemble takes in script order.")
+@click.option("--instructions", "-i", help="Brief, e.g. 'focus on the food market'.")
+@click.option("--captions/--no-captions", default=None)
+@click.option("--burn-in/--sidecar", "burn_in", default=None)
+@click.option("--profile", "profile_ref", help="Profile id or name (default: best match).")
+@click.option("--no-profile", is_flag=True, help="Ignore creator profiles (generic baseline).")
+@click.option("--planner", type=click.Choice(["auto", "baseline", "llm"]), default="auto")
+@click.option("--include-asset", "include", multiple=True)
+@click.option("--exclude-asset", "exclude", multiple=True)
+@click.option("--strict-duration/--no-strict-duration", default=True)
+@click.option("--seed", type=int, default=0)
+@pass_ctx
+def plan_create(c: Context, project_ref: str, target: float | None, tolerance: float | None,
+                aspect_ratio: str | None, music: tuple[str, ...], driver: str | None,
+                ordering: str | None, script_path: Path | None, instructions: str | None,
+                captions: bool | None, burn_in: bool | None, profile_ref: str | None,
+                no_profile: bool, planner: str, include: tuple[str, ...],
+                exclude: tuple[str, ...], strict_duration: bool, seed: int) -> None:
+    """Plan a draft edit of a project's footage."""
+    from ai_video_editor.domain.profile import EditDriver, Ordering
+    from ai_video_editor.planning.request import PlanRequest
+    from ai_video_editor.planning.service import make_plan, plan_summary
+    from ai_video_editor.style.profile_builder import resolve_profile
+
+    proj = c.ws.project(project_ref)
+    prof = resolve_profile(c.ws, profile_ref) if profile_ref else None
+    request = PlanRequest(
+        project_id=proj.id, profile_id=prof.id if prof else None,
+        target_duration_seconds=target, duration_tolerance_seconds=tolerance,
+        strict_duration=strict_duration, aspect_ratio=aspect_ratio, instructions=instructions,
+        music_asset_ids=list(music), driver=EditDriver(driver) if driver else None,
+        ordering=Ordering(ordering) if ordering else None,
+        script_path=str(script_path) if script_path else None, captions=captions,
+        burn_in_captions=burn_in, include_asset_ids=list(include),
+        exclude_asset_ids=list(exclude), seed=seed, use_profile=not no_profile,
+    )
+    result = make_plan(c.ws, request, planner=planner)  # type: ignore[arg-type]
+    click.echo(plan_summary(result.plan))
+    for note in result.plan.notes:
+        click.echo(f"  note: {note}")
+    click.echo(f"saved {result.plan.id} -> {result.json_path}")
+
+
+@plan.command("show")
+@click.argument("plan_id")
+@click.option("--json", "as_json", is_flag=True)
+@pass_ctx
+def plan_show(c: Context, plan_id: str, as_json: bool) -> None:
+    """Show a plan."""
+    from ai_video_editor.domain.plan import EditPlan
+    from ai_video_editor.planning.service import plan_summary
+
+    p = c.ws.repo.get(EditPlan, plan_id)
+    if as_json:
+        click.echo(p.model_dump_json(indent=2))
+    else:
+        click.echo(plan_summary(p))
+
+
+@plan.command("list")
+@click.argument("project_ref")
+@pass_ctx
+def plan_list(c: Context, project_ref: str) -> None:
+    """List plans for a project."""
+    from ai_video_editor.domain.plan import EditPlan
+
+    for p in c.ws.repo.list(EditPlan, project_id=c.ws.project(project_ref).id):
+        parent = f" (revision of {p.parent_plan_id})" if p.parent_plan_id else ""
+        click.echo(f"{p.id}  {p.created_at:%Y-%m-%d %H:%M}  {p.planner.name}  "
+                   f"{p.program_duration:.1f}s  clips={len(p.clips)}{parent}")
+
+
+@plan.command("validate")
+@click.argument("ref")
+@pass_ctx
+def plan_validate(c: Context, ref: str) -> None:
+    """Validate a stored plan id or a plan JSON file."""
+    from ai_video_editor.domain.plan import EditPlan
+    from ai_video_editor.planning.service import load_plan_file, plan_profile
+    from ai_video_editor.planning.validation import validate_plan
+
+    p = load_plan_file(Path(ref)) if Path(ref).is_file() else c.ws.repo.get(EditPlan, ref)
+    report = validate_plan(c.ws, p, profile=plan_profile(c.ws, p))
+    for e in report.errors:
+        click.echo(f"error: {e}")
+    for w in report.warnings:
+        click.echo(f"warning: {w}")
+    click.echo("valid" if report.ok else "invalid")
+    if not report.ok:
+        raise SystemExit(1)
+
+
+# ---------------------------------------------------------------------- render
+
+
+@cli.command()
+@click.argument("plan_id")
+@click.option("--quality", type=click.Choice(["draft", "final"]), default="draft")
+@click.option("--output", type=click.Path(path_type=Path))
+@pass_ctx
+def render(c: Context, plan_id: str, quality: str, output: Path | None) -> None:
+    """Render a plan with FFmpeg and write a QA report next to it."""
+    from ai_video_editor.domain.common import new_id
+    from ai_video_editor.domain.plan import EditPlan
+    from ai_video_editor.rendering.ffmpeg_renderer import Renderer
+    from ai_video_editor.rendering.qa import run_qa, write_qa
+    from ai_video_editor.storage.records import RenderRecord
+
+    p = c.ws.repo.get(EditPlan, plan_id)
+    record = RenderRecord(id=new_id("render"), edit_plan_id=p.id, output_path="",
+                          quality=quality)
+    try:
+        result = Renderer(c.ws).render(p, quality=quality, output=output)  # type: ignore[arg-type]
+    except EditorError as exc:
+        record.error = str(exc)
+        c.ws.repo.save(record)
+        raise
+    report = run_qa(c.ws, p, result.output, result.settings)
+    qa_json, qa_md = write_qa(report, result.output)
+    record.output_path = str(result.output)
+    record.succeeded = report.status != "fail"
+    record.qa_report_path = str(qa_json)
+    record.settings = {"width": result.settings.width, "height": result.settings.height,
+                       "fps": result.settings.fps, "crf": result.settings.crf,
+                       "preset": result.settings.preset}
+    c.ws.repo.save(record)
+    click.echo(f"rendered {result.output} ({result.intermediates_rendered} clips rendered, "
+               f"{result.intermediates_reused} reused)")
+    if result.srt:
+        click.echo(f"captions: {result.srt}")
+    click.echo(f"QA {report.status.upper()}: {qa_md}")
+    for check in report.checks:
+        if check.status != "pass":
+            click.echo(f"  {check.status}: {check.name}: {check.detail}")
+
+
 def main() -> None:
     try:
         cli(standalone_mode=False)

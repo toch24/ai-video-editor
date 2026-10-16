@@ -131,6 +131,7 @@ class FFmpeg:
         frame_bytes = width * height * channels
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.stdout is not None
+        finished = False
         try:
             while True:
                 buf = proc.stdout.read(frame_bytes)
@@ -138,12 +139,9 @@ class FFmpeg:
                     break
                 frame = np.frombuffer(buf, dtype=np.uint8)
                 yield frame.reshape((height, width) if channels == 1 else (height, width, 3))
+            finished = True
         finally:
-            proc.stdout.close()
-            stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-            code = proc.wait()
-            if code not in (0, None) and code > 0:
-                raise MediaError(f"frame decode failed for {path.name}: {_tail(stderr)}")
+            _close_stream(proc, path, finished, "frame decode")
 
     def iter_audio_chunks(
         self,
@@ -175,6 +173,7 @@ class FFmpeg:
         chunk_bytes = int(sample_rate * chunk_seconds) * 4
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.stdout is not None
+        finished = False
         try:
             while True:
                 buf = proc.stdout.read(chunk_bytes)
@@ -182,12 +181,9 @@ class FFmpeg:
                     break
                 usable = len(buf) - (len(buf) % 4)
                 yield np.frombuffer(buf[:usable], dtype=np.float32)
+            finished = True
         finally:
-            proc.stdout.close()
-            stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-            code = proc.wait()
-            if code > 0:
-                raise MediaError(f"audio decode failed for {path.name}: {_tail(stderr)}")
+            _close_stream(proc, path, finished, "audio decode")
 
     def read_audio(
         self, path: Path, *, sample_rate: int, start: float | None = None,
@@ -219,6 +215,20 @@ class FFmpeg:
         if not out.exists():
             raise MediaError(f"no frame could be extracted from {path.name} at {at_seconds:.2f}s")
         return out
+
+
+def _close_stream(proc: subprocess.Popen[bytes], path: Path, finished: bool, what: str) -> None:
+    """Reap a decoder. A consumer that stops early is not an error: stop ffmpeg quietly."""
+    assert proc.stdout is not None
+    if not finished:
+        proc.kill()
+    proc.stdout.close()
+    stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+    if proc.stderr:
+        proc.stderr.close()
+    code = proc.wait()
+    if finished and code > 0:
+        raise MediaError(f"{what} failed for {path.name}: {_tail(stderr)}")
 
 
 def _tail(text: str, lines: int = 6) -> str:

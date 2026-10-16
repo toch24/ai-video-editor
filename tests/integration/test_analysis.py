@@ -149,3 +149,14 @@ def test_numpy_beat_tracker_matches_click_track(ws, media_dir: Path) -> None:
     phase = np.array([(b + 0.3) % 0.6 - 0.3 for b in beats])
     assert float(np.median(np.abs(phase))) < 0.05
     assert len(onsets) >= 20
+
+
+def test_stopping_a_decode_early_is_not_an_error(ws, media_dir: Path) -> None:
+    path = make_video(media_dir / "long.mp4", [("red", 3.0)], audio="tone")
+    frames = ws.ffmpeg.iter_rgb_frames(path, fps=10, width=32, height=24)
+    first = next(frames)
+    assert first.shape == (24, 32, 3)
+    frames.close()  # must not raise
+    chunks = ws.ffmpeg.iter_audio_chunks(path, sample_rate=8000, chunk_seconds=0.5)
+    assert next(chunks).size == 4000
+    chunks.close()
