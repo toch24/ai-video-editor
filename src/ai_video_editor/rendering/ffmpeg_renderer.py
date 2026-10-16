@@ -270,8 +270,12 @@ class Renderer:
             assert cur is not None
             d = round(trans.duration_seconds * rs.fps) / rs.fps
             if trans.type == "crossfade" and d > 0:
-                v, a = new("v"), new("a")
-                graph.append(f"{cur[0]}[{i}:v]xfade=transition=fade:duration={d:.4f}:"
+                v, a, x, y = new("v"), new("a"), new("v"), new("v")
+                # xfade needs equal time bases; a concat output (1/1000000) meeting a clip
+                # intermediate (1/1000) would otherwise fail to configure.
+                graph.append(f"{cur[0]}settb=AVTB{x}")
+                graph.append(f"[{i}:v]settb=AVTB{y}")
+                graph.append(f"{x}{y}xfade=transition=fade:duration={d:.4f}:"
                              f"offset={length - d:.4f}{v}")
                 graph.append(f"{cur[1]}[{i}:a]acrossfade=d={d:.4f}:c1=tri:c2=tri{a}")
                 cur = (v, a)

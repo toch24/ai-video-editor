@@ -112,6 +112,35 @@ def test_transitions_speed_and_overlays_keep_exact_duration(ws, footage) -> None
     assert rgb(4.98).max() < 60  # inside the dip to black
 
 
+def test_crossfade_after_joined_cuts_and_dip_renders(ws, footage) -> None:
+    """A crossfade whose outgoing side is a concat of earlier clips (or a dip) must render."""
+    proj, _ = footage
+    a, b, c, d, e = sorted((x for x in ws.repo.list(MediaAsset, project_id=proj.id)
+                            if x.role == MediaRole.FOOTAGE), key=lambda x: x.filename)[:5]
+    plan = make_plan(ws, PlanRequest(project_id=proj.id, target_duration_seconds=8.0,
+                                     use_profile=False, use_music=False)).plan
+    plan.clips = [
+        PlanClip(id="c1", media_asset_id=a.id, source_start_seconds=0.0, source_end_seconds=2.0,
+                 timeline_start_seconds=0.0),
+        PlanClip(id="c2", media_asset_id=b.id, source_start_seconds=0.0, source_end_seconds=2.0,
+                 timeline_start_seconds=2.0),
+        PlanClip(id="c3", media_asset_id=c.id, source_start_seconds=0.0, source_end_seconds=2.0,
+                 timeline_start_seconds=3.5,
+                 transition_in=PlanTransition(type="crossfade", duration_seconds=0.5)),
+        PlanClip(id="c4", media_asset_id=d.id, source_start_seconds=0.0, source_end_seconds=2.0,
+                 timeline_start_seconds=5.5,
+                 transition_in=PlanTransition(type="dip_to_black", duration_seconds=0.4)),
+        PlanClip(id="c5", media_asset_id=e.id, source_start_seconds=0.0, source_end_seconds=2.0,
+                 timeline_start_seconds=7.0,
+                 transition_in=PlanTransition(type="crossfade", duration_seconds=0.5)),
+    ]
+    plan.target_duration_seconds = 9.0
+    save_plan(ws, plan)
+    result = Renderer(ws).render(plan, quality="draft")
+    assert plan.program_duration == pytest.approx(9.0)
+    assert probe_duration(ws, result.output) == pytest.approx(9.0, abs=0.08)
+
+
 def test_speech_plan_with_captions_and_ducked_music(ws, media_dir: Path, tmp_path: Path) -> None:
     make_video(media_dir / "talk.mp4", [("blue", 6.0), ("red", 6.0)], size=(320, 240),
                creation_time="2024-06-01T09:00:00Z")

@@ -1,5 +1,99 @@
 Personal AI Video Editor — Implementation Plan
 
+Implementation status
+
+Milestones 0-8 are implemented. Last full check run (from the repository root):
+.venv/bin/ruff check src tests -> All checks passed; .venv/bin/mypy -> no issues in 68 source files;
+.venv/bin/python -m pytest -q -W ignore::DeprecationWarning -> 149 passed. An end-to-end CLI smoke test on
+synthetic media (two reference projects, one new project) ran import, profile build, plan, render (QA PASS),
+plan edit, profile learn, re-plan, export and eval. The sections below are the original spec; this section
+records what exists and what is not yet met. Test files are under tests/unit and tests/integration.
+
+Important: the milestone 8 criterion "demonstrate whether personalization improves over the generic baseline"
+is NOT met. The evaluation harness runs and reports (smoke run: n=2 synthetic holdouts, reported as
+"insufficient data"), but no real creator data has been evaluated, so no improvement is claimed.
+
+Milestone 0 - Repository and design baseline: done.
+  Built: pyproject.toml with extras (scenes, audio, transcribe, anthropic, all, dev), .env.example, config.py,
+  `ave doctor`, versioned Pydantic domain models, ADRs 0001-0004, README.
+  Acceptance: setup instructions in README; tests need no credentials (all provider tests use the mock);
+  no media or secrets in the repo. Tests: tests/unit/test_foundation.py.
+
+Milestone 1 - Media inventory: done.
+  Built: `ave project create|list`, `ave ingest`, ffprobe metadata, content hashing, duplicate detection,
+  SQLite catalog (ADR 0002), warnings for unreadable media.
+  Acceptance: re-running ingest is idempotent, missing/invalid/duplicate files are covered.
+  Tests: tests/integration/test_inventory.py.
+
+Milestone 2 - Shot analysis: done (optional capabilities degrade, not fail).
+  Built: `ave analyze` with cached, resumable stages (segments, visual, transcript, audio); PySceneDetect or
+  FFmpeg scdet; frame sampling; sidecar .srt/.vtt or faster-whisper transcription; beat/onset analysis
+  (librosa or numpy fallback); optional `ave describe` through an LLM provider.
+  Acceptance: shots reference valid source ranges; analysis resumes and uses the cache; tests use tiny
+  synthetic media and no network. Tests: tests/integration/test_analysis.py,
+  tests/unit/test_analysis_units.py, tests/unit/test_describe.py.
+
+Milestone 3 - Reference timeline import: done.
+  Built: `ave timeline import|inspect|show|list|remove|add-render` over OTIO (otio, FCP7 XML, FCPX XML,
+  CMX 3600 EDL; ADR 0001), relinking by path/name/timecode with a mapping method and confidence, warnings for
+  unsupported features, rendered-only references labelled `rendered_output`.
+  Acceptance: a generated sample timeline imports reproducibly; source time and timeline time are separate
+  fields; unmapped clips are reported. Tests: tests/integration/test_timeline_import.py (fixture
+  tests/fixtures/sample.edl). Not met for real editors: fidelity was validated on generated fixtures and an
+  OTIO round trip, not on files exported by Premiere/Resolve/Final Cut themselves.
+
+Milestone 4 - Creator profile: done.
+  Built: `ave profile build|show|list|prefs`, statistics with sample counts, provenance and confidence,
+  historical edit examples, human-readable report.
+  Acceptance: values are computed from imported timelines; rendered-only data is labelled and not treated as
+  timeline fact; empty, partial and valid projects are covered. Tests: tests/unit/test_profile.py.
+
+Milestone 5 - Search and retrieval: done, without CLIP.
+  Built: `ave search`, candidate pool, scoring (quality, query relevance, similarity to kept/rejected
+  examples, novelty), bounded results with evidence.
+  Acceptance: works with no LLM; the built-in colour/layout embedding is optional and failure does not break
+  search. Not met: the optional CLIP/SigLIP embedding adapter was not built. Tests:
+  tests/unit/test_retrieval.py.
+
+Milestone 6 - First personalized draft edit: done.
+  Built: `ave plan create|show|list|validate`, baseline planner, LLM planner behind a provider interface
+  (Anthropic, local OpenAI-compatible, mock; ADR 0004), plan validation, FFmpeg renderer (hard cuts,
+  crossfades, dips, speed, captions, music bed), QA report via `ave render`.
+  Acceptance: a valid saved plan and draft are produced (smoke test: QA PASS); every clip references a valid
+  source range (validation); profile data and examples are used when present and the planner falls back
+  to neutral defaults otherwise; no model-produced commands are executed. A renderer timebase bug found in the
+  smoke test is fixed with a regression test. Tests: tests/unit/test_planning.py,
+  tests/integration/test_render.py. Not verified: the Anthropic adapter has never been run against the live API
+  (no key, no network in tests) and has no mocked-SDK unit test; only the mock and planner paths are tested.
+
+Milestone 7 - Human review and corrections: done.
+  Built: `ave plan edit|diff`, `ave feedback apply|template|import-timeline|list`, `ave profile learn`,
+  replayable corrections, revisions that keep the original, NLE round-trip re-import, shrunk preference
+  adjustments (n/(n+5)), rejected-clip down-weighting.
+  Acceptance: corrections persist and replay deterministically; originals are never overwritten; a later
+  plan uses the learned profile (smoke test: shot-length scale x0.91 from 2 trims). Tests:
+  tests/unit/test_corrections.py, tests/unit/test_preferences.py, tests/unit/test_plan_diff.py,
+  tests/integration/test_nle_roundtrip.py, tests/unit/test_cli_integration.py.
+
+Milestone 8 - Evaluation and editor integration: built; the improvement claim is not demonstrated.
+  Built: `ave eval run|report|rubric|rate|ratings` (leave-one-out over four conditions with bootstrap
+  intervals and sample sizes), `ave export` to otio/fcp_xml/fcpx_xml/edl with per-format losses reported
+  (ADR 0001). Eval profiles are hidden from everyday planning.
+  Acceptance: repeatable harness, rubric and baseline comparison exist; NLE handoff works for the formats
+  above with documented losses. Not met: demonstrating improvement over the baseline (needs real creator
+  data); the `corrections` condition is not strictly leave-one-out. Tests: tests/unit/test_eval_harness.py,
+  tests/unit/test_eval_metrics.py, tests/integration/test_export.py.
+
+Known limitations (carried into section 18)
+  - Third-party CMX 3600 dissolves take the media from FROM CLIP (often the outgoing clip); needs real-NLE
+    fixture EDLs.
+  - A user-added transition on the creator's avoid list still fails validation (product decision pending).
+  - feedback/diff.py re-reads the OTIO file (_side_info) because RawClip does not expose metadata hints or
+    transition offsets.
+  - EvaluationRecord has no params field (needs a storage schema change).
+  - The planner can still pick a rejected clip when the project has too few distinct shots.
+  - FCP XML and FCPX export drop clip speed; FCPX export drops transitions.
+
 1. Product goal
 
 Build a creator-specific AI video editor that learns an individual creator’s editorial patterns from previous projects and applies those patterns to new raw footage.
@@ -754,16 +848,20 @@ General constraints:
 • When uncertain about an editor’s project format or API, verify with a fixture/documentation before implementing the adapter.
 • Keep TODOs specific and tied to a milestone.
 
-18. First task for Claude
+18. Next steps
 
-Start with Milestone 0 only.
+Milestones 0-8 are implemented (see "Implementation status" above). Follow-ups in priority order:
 
-Inspect the repository, then propose the minimal project skeleton, dependency choices, initial domain models, test strategy, and the timeline-import decision that should be validated. If the repository is empty, create only the Milestone 0 deliverables. Do not implement later milestones yet.
+1. Evaluate on real creator data. Import 8+ real reference timelines (exported from the creator's own NLE), run `ave eval run` with several holdouts, collect blind ratings with `ave eval rubric` / `ave eval rate`, and report whether the statistics, retrieval and corrections conditions beat the baseline. Until then, no improvement claim. Include real Premiere/Resolve/Final Cut exports and EDLs as fixtures (also resolves the CMX 3600 dissolve FROM CLIP / TO CLIP question).
+2. Strict leave-one-out for the corrections condition: add an exclude_project_ids filter to preferences.learn and load_examples, and recompute adjustments per evaluation run.
+3. Decide the avoid-list policy for user corrections: keep the validation error or downgrade it to a warning for planner.name in {revision, nle_reimport}.
+4. CLIP/SigLIP embedding adapter behind the existing embedding reference, optional extra, with failure falling back to current retrieval.
+5. Word-level cut refinement for speech: use word timestamps from the transcriber to trim filler and tighten padding, instead of sentence-level cuts only.
+6. OTIO speed fidelity: carry speed ramps through FCP XML / FCPX export and re-import (currently dropped there).
+7. Validate the Anthropic provider against the live API in an opt-in test (skipped without a key) and add a mocked-SDK unit test for request construction, refusal and max_tokens handling.
+8. Timeline adapters cleanup: expose clip metadata hints and transition in/out offsets on RawClip so feedback/diff.py can drop its second OTIO read.
+9. Store evaluation parameters (EvaluationRecord.params) with a schema bump.
+10. Better handling of scarce footage: when the planner must reuse a previously rejected clip, surface it prominently in the plan summary.
+11. Only after 1 shows a clear baseline and enough corrections exist: consider fine-tuning, with held-out evaluation (section 13). Do not build a web frontend before step 1 shows value.
 
-After Milestone 0, report:
-
-• Files created/changed.
-• Architecture decisions and trade-offs.
-• Setup/test commands run and their actual results.
-• Questions or blockers.
-• The exact next milestone and acceptance criteria.
+Working rules from section 17 still apply to every follow-up: smallest end-to-end slice, tests for behavior and failure cases, report exact commands and results, never fake data or results.

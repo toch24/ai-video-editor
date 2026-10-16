@@ -3,11 +3,22 @@
 Tracks: V1 (primary picture), V2 (cutaways), A1 (V1 source sound), A2 (music).
 A plan crossfade (incoming clip overlaps the previous one by ``d``) becomes an OTIO
 transition centred on a cut at the middle of the overlap, which is how NLEs model it.
-EDL can carry only V1; other tracks are reported as dropped.
+
+What each format keeps (asserted by tests/integration/test_export.py):
+
+- ``otio``: everything.
+- ``fcp_xml`` (Premiere, Resolve): all tracks and transitions; clip speed is dropped by the
+  FCP 7 writer. Each clip carries an ``ave_clip=plan/clip`` comment so re-imports match by id.
+- ``fcpx_xml`` (Final Cut): all tracks; transitions and clip speed are dropped by the writer.
+- ``edl``: V1 only. Written by :func:`_write_edl`, not the OTIO adapter, because that adapter
+  emits wrong source-out times for speed changes and attaches the outgoing clip's speed and
+  media path to the dissolve event. EDL dissolves start at the incoming clip's first
+  frame, so EDL keeps the plan's own clip geometry instead of the centred cut.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from ai_video_editor.domain.models import MediaAsset
@@ -19,8 +30,25 @@ from ai_video_editor.workspace import Workspace
 EXPORT_FORMATS = {"otio": ("otio_json", ".otio"), "fcp_xml": ("fcp_xml", ".xml"),
                   "fcpx_xml": ("fcpx_xml", ".fcpxml"), "edl": ("cmx_3600", ".edl")}
 
+# fmt -> (NLEs that import it, what it keeps); mirrors docs/adr/0001-timeline-interchange.md.
+# EDL has no dip to black: it is written as a dissolve with this comment so a re-import of the
+# file (feedback.diff) can tell the two apart.
+EDL_DIP_MARKER = "DIP TO BLACK"
+FORMAT_INFO = {
+    "otio": ("DaVinci Resolve 18.5+ (File > Import > Timeline)", "all tracks, transitions, speed"),
+    "fcp_xml": ("Premiere Pro, DaVinci Resolve (FCP 7 XML)",
+                "all tracks and transitions; clip speed is dropped"),
+    "fcpx_xml": ("Final Cut Pro", "all tracks; transitions and clip speed are dropped"),
+    "edl": ("any NLE (CMX 3600)", "V1 only; dissolves only; speed kept as M2"),
+}
+
 
 def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None):
+    """Build the OTIO timeline for ``plan`` on a whole-frame grid.
+
+    Every position is converted to integer frames once and V1 is laid out from cut
+    boundaries, so rounding can never open gaps or let the clips drift against each other.
+    """
     import opentimelineio as otio
     from opentimelineio.opentime import RationalTime, TimeRange
 
@@ -28,66 +56,82 @@ def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None):
     assets = {a.id: a for a in ws.repo.list(
         MediaAsset, id=sorted({c.media_asset_id for c in plan.clips}))}
 
-    def rt(seconds: float) -> RationalTime:
-        return RationalTime(round(seconds * rate), rate)
+    def fr(seconds: float) -> int:
+        # Half-up (not banker's) so x.5-frame positions round the same way everywhere.
+        return math.floor(seconds * rate + 0.5 + 1e-9)
+
+    def rt(frames: float) -> RationalTime:
+        return RationalTime(frames, rate)
 
     def media_ref(asset: MediaAsset):
         offset = parse_timecode(asset.start_timecode, asset.fps) or 0.0
         return otio.schema.ExternalReference(
             target_url=Path(asset.path).as_uri(),
-            available_range=TimeRange(rt(offset), rt(asset.duration_seconds or 0.0)),
+            available_range=TimeRange(rt(fr(offset)), rt(fr(asset.duration_seconds or 0.0))),
         ), offset
 
-    def make_clip(c: PlanClip, src_start: float, src_end: float):
+    def make_clip(c: PlanClip, track: str, src_shift: int, frames: int):
+        """``src_shift`` timeline frames trimmed off the head; ``frames`` = clip duration."""
         asset = assets[c.media_asset_id]
         ref, offset = media_ref(asset)
-        duration = (src_end - src_start) / c.speed
+        start = fr(offset + c.source_start_seconds) + round(src_shift * c.speed)
         clip = otio.schema.Clip(name=asset.filename, media_reference=ref,
-                                source_range=TimeRange(rt(offset + src_start), rt(duration)))
+                                source_range=TimeRange(rt(start), rt(frames)))
         if abs(c.speed - 1.0) > 1e-6:
             clip.effects.append(otio.schema.LinearTimeWarp(time_scalar=c.speed))
+        # The track name keeps the audio twin of a V1 clip from serialising identically to
+        # it: the FCP 7 writer would otherwise emit it as a dangling reference.
         clip.metadata["ai_video_editor"] = {"clip_id": c.id, "plan_id": plan.id,
-                                            "rationale": c.rationale or ""}
+                                            "track": track, "rationale": c.rationale or ""}
+        # FCP 7 XML drops our metadata but keeps clip comments, which lets a re-import match
+        # clips by id rather than by source overlap (feedback.diff parses this pattern).
+        clip.metadata["fcp_xml"] = {"comments": {"mastercomment1": f"ave_clip={plan.id}/{c.id}"}}
         return clip
 
     timeline = otio.schema.Timeline(name=f"{plan.id} draft")
     v1 = otio.schema.Track(name="V1", kind=otio.schema.TrackKind.Video)
     a1 = otio.schema.Track(name="A1", kind=otio.schema.TrackKind.Audio)
     primary = plan.track_clips(Track.V1)
-    trims: list[tuple[float, float]] = [(c.source_start_seconds, c.source_end_seconds)
-                                        for c in primary]
-    for i, clip in enumerate(primary):
-        if i and clip.transition_in.type == "crossfade":
-            half = clip.transition_in.duration_seconds / 2
-            ps, pe = trims[i - 1]
-            trims[i - 1] = (ps, pe - half * primary[i - 1].speed)
-            s, e = trims[i]
-            trims[i] = (s + half * clip.speed, e)
+    # Cut boundary in front of each clip. A crossfade overlap [S, S+n) becomes a cut at its
+    # midpoint with the transition centred on it; a dip to black stays on the plan's cut.
+    starts = [fr(c.timeline_start_seconds) for c in primary]
+    span = [(0, 0)] * len(primary)  # (frames before the cut, frames after) per transition
+    bounds = list(starts)
     for i, clip in enumerate(primary):
         trans = clip.transition_in
-        if i and trans.type != "cut":
-            half = rt(trans.duration_seconds / 2)
-            name = "Cross Dissolve" if trans.type == "crossfade" else "Dip to Black"
+        n = fr(trans.duration_seconds) if i and trans.type != "cut" else 0
+        if n > 0:
+            span[i] = (n // 2, n - n // 2)
+            if trans.type == "crossfade":
+                bounds[i] = starts[i] + n // 2
+    if primary:
+        bounds.append(fr(primary[-1].timeline_end_seconds))
+    for i, clip in enumerate(primary):
+        frames = bounds[i + 1] - bounds[i]
+        shift = bounds[i] - starts[i]
+        before, after = span[i]
+        if before + after:
+            name = "Cross Dissolve" if clip.transition_in.type == "crossfade" else "Dip to Black"
             v1.append(otio.schema.Transition(
                 name=name, transition_type=otio.schema.TransitionTypes.SMPTE_Dissolve,
-                in_offset=half, out_offset=half))
-        v1.append(make_clip(clip, *trims[i]))
+                in_offset=rt(before), out_offset=rt(after)))
+        v1.append(make_clip(clip, "V1", shift, frames))
         if clip.use_source_audio and assets[clip.media_asset_id].has_audio:
-            a1.append(make_clip(clip, *trims[i]))
+            a1.append(make_clip(clip, "A1", shift, frames))
         else:
-            a1.append(otio.schema.Gap(source_range=TimeRange(
-                rt(0), rt((trims[i][1] - trims[i][0]) / clip.speed))))
+            a1.append(otio.schema.Gap(source_range=TimeRange(rt(0), rt(frames))))
     timeline.tracks.append(v1)
 
     def placed_track(name: str, kind: str, clips: list[PlanClip]):
         track = otio.schema.Track(name=name, kind=kind)
-        cursor = 0.0
+        cursor = 0
         for c in clips:
-            if c.timeline_start_seconds > cursor + 1e-6:
-                track.append(otio.schema.Gap(source_range=TimeRange(
-                    rt(0), rt(c.timeline_start_seconds) - rt(cursor))))
-            track.append(make_clip(c, c.source_start_seconds, c.source_end_seconds))
-            cursor = c.timeline_end_seconds
+            at = fr(c.timeline_start_seconds)
+            frames = fr(c.timeline_end_seconds) - at
+            if at > cursor:
+                track.append(otio.schema.Gap(source_range=TimeRange(rt(0), rt(at - cursor))))
+            track.append(make_clip(c, name, 0, frames))
+            cursor = at + frames
         return track
 
     overlays = plan.track_clips(Track.V2)
@@ -100,6 +144,83 @@ def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None):
     return timeline
 
 
+def _edl_reel(asset: MediaAsset) -> str:
+    stem = "".join(ch for ch in Path(asset.filename).stem.upper() if ch.isalnum())
+    return (stem or "AX")[:8]
+
+
+def _write_edl(ws: Workspace, plan: EditPlan, path: Path) -> None:
+    """CMX 3600 EDL of V1 on the plan's own geometry (see module docstring)."""
+    from opentimelineio.opentime import RationalTime
+
+    rate = plan.output.fps
+    primary = plan.track_clips(Track.V1)
+    assets = {a.id: a for a in ws.repo.list(
+        MediaAsset, id=sorted({c.media_asset_id for c in primary}))}
+
+    def fr(seconds: float) -> int:
+        return math.floor(seconds * rate + 0.5 + 1e-9)
+
+    def tc(frames: int) -> str:
+        return RationalTime(frames, rate).to_timecode(rate)
+
+    lines = [f"TITLE: {plan.id} draft", ""]
+    for i, clip in enumerate(primary):
+        asset = assets[clip.media_asset_id]
+        reel = _edl_reel(asset)
+        offset = parse_timecode(asset.start_timecode, asset.fps) or 0.0
+        rec_in, rec_out = fr(clip.timeline_start_seconds), fr(clip.timeline_end_seconds)
+        if i + 1 < len(primary):
+            # A clip ends where the next one's dissolve begins; the rest of it is implied.
+            rec_out = min(rec_out, fr(primary[i + 1].timeline_start_seconds))
+        src_in = fr(offset + clip.source_start_seconds)
+        src_out = src_in + round((rec_out - rec_in) * clip.speed)
+        trans = clip.transition_in
+        n = fr(trans.duration_seconds) if i and trans.type != "cut" else 0
+        number = f"{i + 1:03d}"
+        if n:
+            # CMX dissolve: a zero-length cut on the outgoing reel, then a D event for the
+            # incoming clip that runs from the start of the dissolve.
+            prev = primary[i - 1]
+            prev_asset = assets[prev.media_asset_id]
+            prev_off = parse_timecode(prev_asset.start_timecode, prev_asset.fps) or 0.0
+            prev_src = fr(prev_off + prev.source_start_seconds) + round(
+                (rec_in - fr(prev.timeline_start_seconds)) * prev.speed)
+            lines.append(f"{number}  {_edl_reel(prev_asset):<8} V     C        "
+                         f"{tc(prev_src)} {tc(prev_src)} {tc(rec_in)} {tc(rec_in)}")
+            lines.append(f"{number}  {reel:<8} V     D {n:03d}    "
+                         f"{tc(src_in)} {tc(src_out)} {tc(rec_in)} {tc(rec_out)}")
+        else:
+            lines.append(f"{number}  {reel:<8} V     C        "
+                         f"{tc(src_in)} {tc(src_out)} {tc(rec_in)} {tc(rec_out)}")
+        if abs(clip.speed - 1.0) > 1e-6:
+            lines.append(f"M2   {reel:<8}\t\t{rate * clip.speed:.1f}\t\t\t{tc(src_in)}")
+        lines.append(f"* FROM CLIP NAME:  {asset.filename}")
+        # The reader takes the incoming clip's media from FROM CLIP on a dissolve event.
+        lines.append(f"* FROM CLIP: {Path(asset.path).as_uri()}")
+        if n and trans.type == "dip_to_black":
+            lines.append(f"* {EDL_DIP_MARKER} (written as a dissolve; EDL has no dip)")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _loss_warnings(plan: EditPlan, fmt: str) -> list[str]:
+    """Plan features the chosen format cannot carry."""
+    warnings: list[str] = []
+    sped = [c.id for c in plan.clips if abs(c.speed - 1.0) > 1e-6]
+    moves = [c.id for c in plan.track_clips(Track.V1)[1:] if c.transition_in.type != "cut"]
+    if fmt in ("fcp_xml", "fcpx_xml") and sped:
+        warnings.append(f"{fmt} cannot carry clip speed; {len(sped)} clip(s) will play at 1x "
+                        f"({', '.join(sped)})")
+    if fmt == "fcpx_xml" and moves:
+        warnings.append(f"fcpx_xml writer drops transitions; {len(moves)} become hard cuts")
+    if fmt == "edl":
+        if any(c.transition_in.type == "dip_to_black" for c in plan.clips):
+            warnings.append("EDL has no dip to black; written as a dissolve")
+        if any(c.gain_db or c.fade_in_seconds or c.fade_out_seconds for c in plan.clips):
+            warnings.append("EDL carries no audio gain or fades")
+    return warnings
+
+
 def export_plan(ws: Workspace, plan: EditPlan, fmt: str, output: Path | None = None
                 ) -> tuple[Path, list[str]]:
     import opentimelineio as otio
@@ -107,15 +228,19 @@ def export_plan(ws: Workspace, plan: EditPlan, fmt: str, output: Path | None = N
     if fmt not in EXPORT_FORMATS:
         raise EditorError(f"unknown export format '{fmt}'; use one of {sorted(EXPORT_FORMATS)}")
     adapter, suffix = EXPORT_FORMATS[fmt]
-    timeline = build_otio(ws, plan)
-    warnings: list[str] = []
-    if fmt == "edl":
-        dropped = [t.name for t in timeline.tracks if t.name != "V1"]
-        timeline.tracks[:] = [t for t in timeline.tracks if t.name == "V1"]
-        if dropped:
-            warnings.append(f"EDL holds one video track; dropped {', '.join(dropped)}")
-    path = output or ws.output_path("exports", f"{plan.id}{suffix}")
-    path = ws.ensure_output_path(path)
+    if not plan.track_clips(Track.V1):
+        raise EditorError(f"plan {plan.id} has no V1 clips to export")
+    warnings = _loss_warnings(plan, fmt)
+    path = ws.ensure_output_path(output or ws.output_path("exports", f"{plan.id}{suffix}"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    otio.adapters.write_to_file(timeline, str(path), adapter_name=adapter)
+    if fmt == "edl":
+        dropped = [name for name, present in (
+            ("V2", plan.track_clips(Track.V2)),
+            ("A1", any(c.use_source_audio for c in plan.track_clips(Track.V1))),
+            ("A2", plan.track_clips(Track.M1))) if present]
+        if dropped:
+            warnings.insert(0, f"EDL holds one video track; dropped {', '.join(dropped)}")
+        _write_edl(ws, plan, path)
+        return path, warnings
+    otio.adapters.write_to_file(build_otio(ws, plan), str(path), adapter_name=adapter)
     return path, warnings

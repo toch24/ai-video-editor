@@ -364,15 +364,23 @@ def profile_show(c: Context, ref: str, as_json: bool) -> None:
 
 
 @profile.command("list")
+@click.option("--all", "show_all", is_flag=True,
+              help="Also list leave-one-out profiles made by 'ave eval run'.")
 @pass_ctx
-def profile_list(c: Context) -> None:
+def profile_list(c: Context, show_all: bool) -> None:
     """List profiles and versions."""
-    from ai_video_editor.domain.profile import CreatorProfile
+    from ai_video_editor.domain.profile import EVAL_PROFILE_PREFIX, CreatorProfile
 
+    hidden = 0
     for p in c.ws.repo.list(CreatorProfile):
+        if not show_all and p.name.startswith(EVAL_PROFILE_PREFIX):
+            hidden += 1
+            continue
         driver = p.statistics.inferred_driver.value if p.statistics.inferred_driver else "-"
         click.echo(f"{p.id}  {p.name} v{p.version}  scope={','.join(p.scope_tags) or 'all'}  "
                    f"timelines={p.statistics.timelines_analyzed}  driver={driver}")
+    if hidden:
+        click.echo(f"({hidden} evaluation profile(s) hidden; --all shows them)")
 
 
 @profile.command("prefs")
@@ -488,6 +496,7 @@ def plan() -> None:
 @click.option("--tolerance", type=float, help="Allowed deviation in seconds.")
 @click.option("--aspect", "aspect_ratio", help="16:9, 9:16, 1:1, 4:5, 2.39:1 ...")
 @click.option("--music", "music", multiple=True, help="Music asset id (repeatable, in order).")
+@click.option("--no-music", is_flag=True, help="No music, even if the project has some.")
 @click.option("--driver", type=click.Choice(["speech", "music", "visual", "mixed"]))
 @click.option("--ordering", type=click.Choice(["chronological", "source", "script", "free"]))
 @click.option("--script", "script_path", type=click.Path(exists=True, path_type=Path),
@@ -508,7 +517,8 @@ def plan_create(c: Context, project_ref: str, target: float | None, tolerance: f
                 ordering: str | None, script_path: Path | None, instructions: str | None,
                 captions: bool | None, burn_in: bool | None, profile_ref: str | None,
                 no_profile: bool, planner: str, include: tuple[str, ...],
-                exclude: tuple[str, ...], strict_duration: bool, seed: int) -> None:
+                exclude: tuple[str, ...], strict_duration: bool, seed: int,
+                no_music: bool) -> None:
     """Plan a draft edit of a project's footage."""
     from ai_video_editor.domain.profile import EditDriver, Ordering
     from ai_video_editor.planning.request import PlanRequest
@@ -521,7 +531,8 @@ def plan_create(c: Context, project_ref: str, target: float | None, tolerance: f
         project_id=proj.id, profile_id=prof.id if prof else None,
         target_duration_seconds=target, duration_tolerance_seconds=tolerance,
         strict_duration=strict_duration, aspect_ratio=aspect_ratio, instructions=instructions,
-        music_asset_ids=list(music), driver=EditDriver(driver) if driver else None,
+        music_asset_ids=list(music), use_music=not no_music,
+        driver=EditDriver(driver) if driver else None,
         ordering=Ordering(ordering) if ordering else None,
         script_path=str(script_path) if script_path else None, captions=captions,
         burn_in_captions=burn_in, include_asset_ids=list(include),
@@ -625,6 +636,22 @@ def render(c: Context, plan_id: str, quality: str, output: Path | None) -> None:
     for check in report.checks:
         if check.status != "pass":
             click.echo(f"  {check.status}: {check.name}: {check.detail}")
+
+
+def _register_extensions() -> None:
+    """Attach the command modules that live outside this file.
+
+    They import Context/pass_ctx/echo_json from here, so they are imported only after
+    everything above is defined. Each register() adds to existing groups ('plan',
+    'profile') rather than replacing them.
+    """
+    from ai_video_editor import cli_eval, cli_export, cli_feedback
+
+    for module in (cli_feedback, cli_eval, cli_export):
+        module.register(cli)
+
+
+_register_extensions()
 
 
 def main() -> None:

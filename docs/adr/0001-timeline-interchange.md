@@ -35,3 +35,20 @@ independent from OTIO and export it back to OTIO-supported formats for NLE hando
   their names, never silently dropped.
 - If no timeline can be exported, a rendered reference video can still be analysed, but
   its statistics are labelled `rendered_output` and never treated as timeline facts.
+
+## Export (Milestone 8)
+
+Plans are exported back through the same formats (`ave export PLAN_ID --format ...`;
+`ave export formats` prints a summary). Each loss is asserted in
+`tests/integration/test_export.py` and reported as a warning at export time.
+
+| Format | Tracks kept | Transitions | Clip speed | Re-import matching |
+| --- | --- | --- | --- | --- |
+| `otio` | V1, V2, A1 (V1 sound), A2 (music) | crossfade and dip, centred on the cut | kept | clip id (OTIO metadata) |
+| `fcp_xml` | all four | crossfade and dip, centred on the cut | dropped | clip id (`ave_clip=plan/clip` clip comment) |
+| `fcpx_xml` | all four | dropped | dropped | source overlap |
+| `edl` | V1 only | dissolves; a dip is written as a dissolve with a `DIP TO BLACK` comment | kept (M2 line) | source overlap, names before paths |
+
+Re-importing an edited export (`ave feedback import-timeline`) turns the user's NLE changes
+into a revision plus feedback events; a format's own losses (for example a dip written as an
+EDL dissolve) are not recorded as user corrections.

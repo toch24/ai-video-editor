@@ -16,6 +16,10 @@ from pydantic import BaseModel, Field
 
 from ai_video_editor.domain.common import Provenance, Record, utcnow
 
+# Profiles built by the evaluation harness carry this name prefix. They are leave-one-out
+# variants scoped to a held-out project, so everyday planning must never pick them.
+EVAL_PROFILE_PREFIX = "eval:"
+
 
 class Confidence(StrEnum):
     NONE = "none"

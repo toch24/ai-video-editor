@@ -22,6 +22,9 @@ class PlanRequest(BaseModel):
     fit: str | None = None
     instructions: str | None = None
     music_asset_ids: list[str] = Field(default_factory=list)
+    # False means "no music at all"; an empty music_asset_ids alone means "pick from the
+    # project's music assets".
+    use_music: bool = True
     driver: EditDriver | None = None
     ordering: Ordering | None = None
     script_path: str | None = None

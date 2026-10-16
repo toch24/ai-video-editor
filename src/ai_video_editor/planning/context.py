@@ -17,12 +17,15 @@ from ai_video_editor.domain.common import Provenance
 from ai_video_editor.domain.models import (
     AudioFeatures,
     EditExample,
+    FeedbackEvent,
+    FeedbackType,
     MediaAsset,
     MediaRole,
     Project,
 )
-from ai_video_editor.domain.plan import CaptionSettings, OutputSettings
+from ai_video_editor.domain.plan import CaptionSettings, EditPlan, OutputSettings
 from ai_video_editor.domain.profile import (
+    EVAL_PROFILE_PREFIX,
     Confidence,
     CreatorProfile,
     Distribution,
@@ -65,9 +68,60 @@ def _even(x: float) -> int:
     return max(16, int(round(x / 2)) * 2)
 
 
+REJECTED_PENALTY = 0.3
+_NEGATIVE = (FeedbackType.REJECT, FeedbackType.REPLACE)  # REPLACE: the replaced-out clip
+_POSITIVE = (FeedbackType.KEEP, FeedbackType.ADD, FeedbackType.TRIM, FeedbackType.REPLACE)
+
+
+def penalise_rejected(ws: Workspace, project: Project, ranked: list[Candidate]) -> int:
+    """Down-weight candidates the user removed from earlier plans of this project.
+
+    A candidate matches a rejected clip by candidate id, or by the same asset with an
+    overlapping source range. A later keep/add of the same material lifts the penalty.
+    Scores are multiplied (not zeroed) so the planner can still use the material when
+    nothing better exists. Sorts ``ranked`` in place and returns how many were penalised.
+    """
+    plan_ids = [p.id for p in ws.repo.list(EditPlan, project_id=project.id)]
+    events = sorted(ws.repo.list(FeedbackEvent, edit_plan_id=plan_ids),
+                    key=lambda e: e.created_at)
+    latest: dict[tuple[str, str | None, float, float], bool] = {}  # material -> rejected?
+    for e in events:
+        decisions = []
+        if e.event_type in _NEGATIVE and e.original_decision:
+            decisions.append((e.original_decision, True))
+        if e.event_type in _POSITIVE and e.revised_decision:
+            decisions.append((e.revised_decision, False))
+        for d, negative in decisions:
+            key = (d["media_asset_id"], d.get("candidate_id"), d["source_start_seconds"],
+                   d["source_end_seconds"])
+            for other in [k for k in latest if _same_material(k, key)]:
+                del latest[other]
+            latest[key] = negative
+    rejected = [k for k, is_rejected in latest.items() if is_rejected]
+    if not rejected:
+        return 0
+    count = 0
+    for c in ranked:
+        key = (c.media_asset_id, c.id, c.source_start, c.source_end)
+        if any(_same_material(key, r) for r in rejected):
+            c.score *= REJECTED_PENALTY
+            c.explanation += "; rejected in an earlier revision"
+            count += 1
+    ranked.sort(key=lambda c: (-c.score, c.order_key))
+    return count
+
+
+def _same_material(a: tuple[str, str | None, float, float],
+                   b: tuple[str, str | None, float, float]) -> bool:
+    if a[1] is not None and a[1] == b[1]:
+        return True
+    return a[0] == b[0] and min(a[3], b[3]) - max(a[2], b[2]) > 0.05
+
+
 def pick_profile(ws: Workspace, project: Project) -> CreatorProfile | None:
     """Latest profile whose scope matches the project's tags, else an unscoped one."""
-    names = sorted({p.name for p in ws.repo.list(CreatorProfile)})
+    names = sorted({p.name for p in ws.repo.list(CreatorProfile)
+                    if not p.name.startswith(EVAL_PROFILE_PREFIX)})
     latest = [lp for n in names if (lp := latest_profile(ws, n)) is not None]
     tags = set(project.content_tags)
     scoped = [p for p in latest if p.scope_tags and tags & set(p.scope_tags)]
@@ -139,6 +193,7 @@ class PlanningContext:
         if not request.use_feedback:
             examples = [e for e in examples if e.provenance != Provenance.FEEDBACK]
         ranked = Ranker(ws, pool, examples=examples).rank(request.instructions)
+        penalised = penalise_rejected(ws, project, ranked) if request.use_feedback else 0
         ctx = cls(ws=ws, request=request, project=project, profile=profile, stats=stats,
                   prefs=prefs, adjustments=adjustments, pool=pool, ranked=ranked, music=[],
                   examples=examples)
@@ -148,6 +203,9 @@ class PlanningContext:
         else:
             ctx.notes.append("no creator profile: using labelled defaults")
         ctx.notes.append(f"{len(examples)} historical examples available for ranking")
+        if penalised:
+            ctx.notes.append(f"{penalised} candidate(s) scored x{REJECTED_PENALTY} because they "
+                             "were rejected in an earlier revision of this project [feedback]")
         ctx._resolve_music()
         ctx._resolve_driver()
         ctx._resolve_ordering()
@@ -166,6 +224,11 @@ class PlanningContext:
     # ------------------------------------------------------------------ pieces
 
     def _resolve_music(self) -> None:
+        if not self.request.use_music:
+            if self.request.music_asset_ids:
+                raise EditorError("music asset ids were given but music is turned off")
+            self.notes.append("no music requested")
+            return
         ids = list(self.request.music_asset_ids)
         assets = {a.id: a for a in self.ws.assets(self.project.id, usable_only=True)}
         if not ids:
