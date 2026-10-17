@@ -83,11 +83,18 @@ If you only have a finished video, ingest it with `--role reference_render` and 
 ave profile build me --tag travel     # also: --timeline ID (exact set), --exclude ID
 ave profile show me                   # values with sample counts, provenance, confidence
 ave profile prefs me --avoid-transition dip_to_black --captions --min-shot 0.8
+ave profile prefs me --max-pause 1.0  # longest pause kept inside speech (seconds)
 ave profile list                      # evaluation profiles are hidden unless --all
 ```
 
 Every `build`, `prefs` and `learn` saves a new profile version. Values with too little
 data are marked low-confidence and defaults carry `default` provenance.
+
+Speech pauses: the profile records the pauses a creator keeps inside a speech clip and
+the ones they cut out with a jump cut, and infers the longest pause they keep. Speech
+plans cut longer pauses between transcript segments (never inside one), keeping the
+creator's lead-in and tail at each cut. The limit comes from `--max-pause`, else the
+profile, else a labelled default of 0.8 s; the plan notes say which and how much was cut.
 
 ### 3. Analyze new footage
 
@@ -138,7 +145,10 @@ ave render PLAN_ID --quality draft     # or final; --output PATH (inside the out
 ```
 
 The render is FFmpeg only (no model-produced commands) and writes a QA report next to it
-(duration within tolerance, streams readable, source ranges valid).
+(duration within tolerance, streams readable, source ranges valid, loudness, unexpected
+silence or black, frozen picture). Values FFmpeg cannot use (output size, fps, loudness
+target, gains, fades) are checked by `ave plan validate`, before any encode. Anamorphic
+sources are rendered at their display shape and late-starting source audio stays in sync.
 
 ### 6. Review, correct, learn
 
@@ -244,8 +254,20 @@ frames are sent only if `AVE_ALLOW_FRAME_UPLOAD=true`. An OpenAI-compatible serv
 ```
 
 Tests need no network or API keys; media tests generate tiny synthetic clips with FFmpeg
-(`tests/media_factory.py`) and are skipped if FFmpeg is missing. The last full run
-recorded in plan.md: 149 passed.
+(`tests/media_factory.py`, `tests/realmedia/synth.py`) and are skipped if FFmpeg is
+missing. The last full run is recorded in plan.md ("Implementation status").
+
+Real-media tests are opt-in. Fetch the pinned, hash-checked samples (about 50 MB, into
+the git-ignored `data/samples`; `--permissive-only` skips fair-use/CC-BY-NC material,
+`--verify-only` re-checks hashes offline), then select the `realmedia` marker:
+
+```bash
+.venv/bin/python scripts/fetch_sample_media.py
+.venv/bin/python -m pytest -m realmedia tests/realmedia
+```
+
+Results, accuracy and timings on those samples are in
+[docs/real-media-testing.md](docs/real-media-testing.md).
 
 ## Known limitations
 
@@ -255,7 +277,9 @@ recorded in plan.md: 149 passed.
   adjustments are aggregated per profile version and may include the held-out project.
 - Rendering: sequential clips, hard cuts, crossfades, dips, speed, captions and music
   bed only; no effects, titles, color or multicam. OTIO speed fidelity is partial
-  (dropped in FCP XML and FCPX export).
+  (dropped in FCPX export; FCP 7 XML keeps constant speed as a Premiere Time Remap,
+  ramps import at their average speed and reverse plays forward; Time Remap has not
+  been checked in a real Premiere or Resolve).
 - Third-party CMX 3600 dissolves may map to the outgoing clip (reel/clip comments), and
   EDL relinking is name/timecode based.
 - A rejected clip can still be re-chosen when the footage has too few distinct shots; the
@@ -265,4 +289,9 @@ recorded in plan.md: 149 passed.
 - Visual similarity uses a small built-in colour/layout embedding; there is no CLIP/SigLIP
   adapter yet, so semantic search relies on metadata, transcript text, optional LLM shot
   descriptions and historical examples.
-- Cuts inside speech snap to sentence boundaries, not word boundaries.
+- Cuts inside speech snap to sentence boundaries, not word boundaries. Pause tightening
+  cuts only between transcript segments and only in the baseline planner (not the LLM
+  planner).
+- Real-media testing covered a small sample set (11 videos, 3 music tracks, 1 speech
+  recording); no phone VFR, HDR, 10-bit, 4K or long-form footage yet. Plain `.ts` files
+  are not ingested (`.mts`/`.m2ts` are), and only the first audio stream is used.

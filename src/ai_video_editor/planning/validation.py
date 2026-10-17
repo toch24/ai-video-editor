@@ -21,6 +21,12 @@ from ai_video_editor.workspace import Workspace, ensure_within
 TIME_EPS = 2e-3
 Report = Callable[[str], None]
 SPEED_RANGE = (0.25, 4.0)
+# Ranges FFmpeg (or a sane mix) accepts; checked before the first encode so a bad value
+# cannot fail the render at the very last step.
+MAX_DIMENSION = 8192
+FPS_RANGE = (1.0, 240.0)
+LOUDNESS_RANGE = (-70.0, -5.0)  # loudnorm's I
+GAIN_RANGE = (-60.0, 24.0)
 # Plan ids name output and cache files (renders/<id>_draft.mp4, exports/<id>.otio).
 SAFE_PLAN_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -94,11 +100,37 @@ def validate_plan(ws: Workspace, plan: EditPlan, *,
         err("output width and height must be even")
     if out.fade_in_seconds + out.fade_out_seconds > program + TIME_EPS and program > 0:
         err("program fades are longer than the program")
+    for message in render_limit_errors(plan):
+        err(message)
     if plan.captions.enabled:
         speech_clips = [c for c in plan.track_clips(Track.V1) if c.use_source_audio]
         if not speech_clips:
             warn("captions requested but no V1 clip carries source audio")
     return report
+
+
+def render_limit_errors(plan: EditPlan) -> list[str]:
+    """Plan values FFmpeg would reject (or that make no sense to mix) at render time."""
+    errors: list[str] = []
+
+    def check(label: str, value: float, lo: float, hi: float) -> None:
+        if not (math.isfinite(value) and lo <= value <= hi):
+            errors.append(f"{label} is {value} (must be between {lo:g} and {hi:g})")
+
+    out = plan.output
+    check("output width", out.width, 16, MAX_DIMENSION)
+    check("output height", out.height, 16, MAX_DIMENSION)
+    check("output fps", out.fps, *FPS_RANGE)
+    if out.loudness_target_lufs is not None:
+        check("loudness target (LUFS)", out.loudness_target_lufs, *LOUDNESS_RANGE)
+    check("output fade in", out.fade_in_seconds, 0.0, math.inf)
+    check("output fade out", out.fade_out_seconds, 0.0, math.inf)
+    check("music duck (dB)", plan.music_duck_db, GAIN_RANGE[0], 0.0)
+    for clip in plan.clips:
+        check(f"clip {clip.id}: gain (dB)", clip.gain_db, *GAIN_RANGE)
+        check(f"clip {clip.id}: fade in", clip.fade_in_seconds, 0.0, math.inf)
+        check(f"clip {clip.id}: fade out", clip.fade_out_seconds, 0.0, math.inf)
+    return errors
 
 
 _CLIP_NUMBERS = ("source_start_seconds", "source_end_seconds", "timeline_start_seconds",

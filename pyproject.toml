@@ -50,6 +50,7 @@ addopts = "-ra"
 markers = [
   "media: tests that need ffmpeg/ffprobe on PATH",
   "slow: tests that take more than a few seconds",
+  "realmedia: opt-in tests on real sample media (scripts/fetch_sample_media.py; run with -m realmedia)",
 ]
 
 [tool.ruff]

@@ -12,10 +12,17 @@ media assets. Conventions:
 - With a ``LinearTimeWarp`` of ``s``, a clip occupying ``d`` timeline seconds consumes
   ``d * s`` seconds of source (OTIO's convention: the source range start is in media
   time, the duration in clip time).
+- FCP 7 XML (Premiere, Resolve) carries speed as a ``Time Remap`` filter (``effectid``
+  ``timeremap``, ``speed`` in percent) and gives ``in``/``out`` in the *retimed* clip's
+  frames, which OTIO's reader passes through as the source start. A remapped clip's
+  start is converted back to media time here (``available_start + (in - available_start)
+  * s``) so it follows the convention above. Speed ramps (``variablespeed``) are read at
+  their average speed and reverse playback forward; both are reported as not applied.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -358,7 +365,8 @@ def read_timeline(
         visit_track(track, kind, counters[kind], 0.0, None, False)
 
     for name, count in sorted(unsupported.items()):
-        warnings.append(f"unsupported effect {name!r} on {count} clip(s); recorded, not applied")
+        note = _UNSUPPORTED_NOTES.get(name, "recorded, not applied")
+        warnings.append(f"unsupported effect {name!r} on {count} clip(s); {note}")
 
     for kind in (TrackKind.VIDEO, TrackKind.AUDIO):
         ordered = sorted((c for c in clips if c.track_kind == kind),
@@ -394,9 +402,15 @@ def _clip_from_item(
     src_start = src_range.start_time.to_seconds()
 
     speed = 1.0
+    retimed = 1.0  # speed of FCP 7 time remaps, whose source start is in retimed frames
     effects: list[EffectInfo] = []
     for effect in item.effects:
-        if isinstance(effect, otio.schema.FreezeFrame):
+        remap = fcp_time_remap(effect)
+        if remap is not None:
+            info = _remap_info(remap, unsupported)
+            effects.append(info)
+            retimed *= float(info.parameters["speed"])
+        elif isinstance(effect, otio.schema.FreezeFrame):
             effects.append(EffectInfo(name="FreezeFrame", kind="time", supported=False))
             unsupported["FreezeFrame"] = unsupported.get("FreezeFrame", 0) + 1
         elif isinstance(effect, otio.schema.LinearTimeWarp):
@@ -409,6 +423,10 @@ def _clip_from_item(
             unsupported[name] = unsupported.get(name, 0) + 1
     if speed <= 0:
         speed = 1.0
+    if retimed > 0 and retimed != 1.0:
+        base = available.start_time.to_seconds() if available is not None else 0.0
+        src_start = base + (src_start - base) * retimed
+        speed *= retimed
 
     if window is not None:
         clipped_start, clipped_end = max(start, window[0]), min(end, window[1])
@@ -431,3 +449,77 @@ def _clip_from_item(
         effects=effects,
         nested=nested,
     )
+
+
+# ------------------------------------------------------------------ FCP 7 Time Remap
+
+FCP_TIME_REMAP = "timeremap"  # effectid of the FCP 7 / Premiere / Resolve speed filter
+_RAMP, _REVERSE = "Time Remap (speed ramp)", "Time Remap (reverse)"
+_UNUSABLE = "Time Remap (hold or unreadable speed)"
+# How an unsupported effect was imported, when it was not simply ignored.
+_UNSUPPORTED_NOTES = {_RAMP: "imported at its average speed",
+                      _REVERSE: "imported playing forward", _UNUSABLE: "imported at 1x"}
+
+
+@dataclass
+class TimeRemap:
+    """The parameters of an FCP 7 ``timeremap`` filter.
+
+    ``speed_percent`` is None when the file gives no usable speed (missing, not a finite
+    number, or 0%, which is a hold).
+    """
+
+    speed_percent: float | None
+    variable: bool = False
+    reverse: bool = False
+
+
+def _flag(value: Any) -> bool:
+    return str(value).strip().upper() in ("1", "TRUE", "YES")
+
+
+def fcp_time_remap(effect: Any) -> TimeRemap | None:
+    """The time remap an OTIO effect read from FCP 7 XML stands for, or None."""
+    try:
+        meta = effect.metadata.get("fcp_xml")
+        if meta is None or str(meta.get("effectid", "")).lower() != FCP_TIME_REMAP:
+            return None
+        params = meta.get("parameter")
+    except AttributeError:
+        return None
+    if params is None:
+        params = []
+    elif hasattr(params, "items"):  # a single <parameter> is not wrapped in a list
+        params = [params]
+    values: dict[str, Any] = {}
+    for param in params:
+        if hasattr(param, "get"):
+            key = str(param.get("parameterid") or param.get("name") or "").lower()
+            values[key] = param.get("value")
+    percent: float | None
+    try:
+        percent = float(str(values.get("speed")))
+    except ValueError:  # missing ("None"), empty or not a number
+        percent = None
+    if percent is not None and (not math.isfinite(percent) or percent == 0):
+        percent = None
+    return TimeRemap(speed_percent=percent, variable=_flag(values.get("variablespeed", "0")),
+                     reverse=_flag(values.get("reverse", "FALSE"))
+                     or (percent is not None and percent < 0))
+
+
+def _remap_info(remap: TimeRemap, unsupported: dict[str, int]) -> EffectInfo:
+    """EffectInfo for a time remap; ``parameters['speed']`` is the factor to apply."""
+    usable = remap.speed_percent is not None
+    speed = abs(remap.speed_percent) / 100.0 if remap.speed_percent is not None else 1.0
+    params: dict[str, Any] = {"speed": speed, "speed_percent": remap.speed_percent}
+    supported = usable and not (remap.variable or remap.reverse)
+    if not usable:
+        unsupported[_UNUSABLE] = unsupported.get(_UNUSABLE, 0) + 1
+    if remap.variable:
+        params["variable"] = True
+        unsupported[_RAMP] = unsupported.get(_RAMP, 0) + 1
+    if remap.reverse:
+        params["reverse"] = True
+        unsupported[_REVERSE] = unsupported.get(_REVERSE, 0) + 1
+    return EffectInfo(name="Time Remap", kind="time", supported=supported, parameters=params)

@@ -15,6 +15,7 @@ import numpy as np
 
 from ai_video_editor.config import Settings
 from ai_video_editor.domain.models import MediaAsset, QualitySignals, Shot
+from ai_video_editor.ingest.inventory import display_dimensions
 from ai_video_editor.media.ffmpeg import FFmpeg
 from ai_video_editor.media.images import (
     color_histogram,
@@ -65,7 +66,8 @@ def frame_fractions(count: int) -> list[float]:
 
 
 def _sample_size(asset: MediaAsset, width: int) -> tuple[int, int]:
-    size = asset.display_size or (16, 9)
+    # Display size, not coded size: anamorphic frames are stretched back to their shape.
+    size = display_dimensions(asset) or (16, 9)
     height = max(16, int(round(width * size[1] / max(size[0], 1) / 2)) * 2)
     return width, height
 

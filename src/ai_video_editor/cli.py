@@ -398,6 +398,9 @@ def profile_list(c: Context, show_all: bool) -> None:
 @click.option("--loudness", "loudness", type=float, help="Target integrated LUFS.")
 @click.option("--min-shot", type=float)
 @click.option("--max-shot", type=float)
+@click.option("--max-pause", "max_pause", type=float,
+              help="Longest pause kept inside speech, in seconds; longer pauses are cut "
+                   "with a jump cut.")
 @click.option("--driver", type=click.Choice(["speech", "music", "visual", "mixed"]))
 @click.option("--ordering", type=click.Choice(["chronological", "source", "script", "free"]))
 @click.option("--notes")
@@ -416,6 +419,7 @@ def profile_prefs(c: Context, name: str, **values: Any) -> None:
     data = prof.explicit_preferences.model_dump()
     mapping = {"target_duration": "target_duration_seconds", "loudness": "loudness_target_lufs",
                "min_shot": "min_shot_seconds", "max_shot": "max_shot_seconds",
+               "max_pause": "max_pause_seconds",
                "avoid": "avoid_transitions", "burn_in_captions": "burn_in_captions"}
     for key, value in values.items():
         if value is None or value == ():
@@ -668,6 +672,13 @@ def _register_extensions() -> None:
 _register_extensions()
 
 
+def error_lines(exc: EditorError) -> list[str]:
+    """The message for a failed command, plus each validation error not already in it."""
+    text = str(exc)
+    details = [e for e in getattr(exc, "errors", None) or [] if e not in text]
+    return [f"error: {text}", *(f"  - {e}" for e in details)]
+
+
 def main() -> None:
     try:
         cli(standalone_mode=False)
@@ -678,7 +689,8 @@ def main() -> None:
         exc.show()
         sys.exit(exc.exit_code)
     except EditorError as exc:
-        click.echo(f"error: {exc}", err=True)
+        for line in error_lines(exc):
+            click.echo(line, err=True)
         sys.exit(2)
     except SystemExit:
         raise

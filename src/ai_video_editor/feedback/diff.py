@@ -19,7 +19,6 @@ mapped to catalogued media are reported, never silently dropped.
 from __future__ import annotations
 
 import bisect
-import itertools
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -595,10 +594,8 @@ class _TimelineReader:
                 clip.use_source_audio = self._has_sound(clip, raw_clip, sound_raw)
         plan = self.original.model_copy(deep=True)
         plan.clips = [c for c, _ in v1] + v2 + m1
-        wanted = {c.id: c.transition_in.duration_seconds for c, _ in v1
-                  if c.transition_in.type == "crossfade"}
-        self.warnings += relayout(plan, [c for c, _ in v1])
-        self.warnings += _keep_dissolves(plan, wanted)
+        # Dissolves keep the editor's length: the restored handles depend on it.
+        self.warnings += relayout(plan, [c for c, _ in v1], clamp=False)
         return plan
 
     def _primary(self, raws: list[RawClip]) -> list[tuple[PlanClip, RawClip]]:
@@ -673,47 +670,6 @@ class _TimelineReader:
             if overlap >= need:
                 return True
         return False
-
-
-def _keep_dissolves(plan: EditPlan, wanted: dict[str, float]) -> list[str]:
-    """Undo ``relayout``'s planner clamp (0.45 x clip) on dissolves the editor made.
-
-    The handles restored for an NLE dissolve make ``d`` the overlap that reproduces the
-    editor's cut points; clamping ``d`` without trimming the handles would push every later
-    clip late. Any dissolve shorter than both clips is valid (validation's limit), so keep
-    it and ripple V1 again; V2/M1 are then kept inside the (shorter) program.
-    """
-    v1 = plan.track_clips(Track.V1)
-    changed = False
-    for prev, clip in itertools.pairwise(v1):
-        d = wanted.get(clip.id)
-        trans = clip.transition_in
-        if (d is not None and trans.type == "crossfade" and trans.duration_seconds < d - 1e-6
-                and d < min(prev.timeline_duration, clip.timeline_duration) - 1e-3):
-            clip.transition_in = PlanTransition(type="crossfade", duration_seconds=round(d, 4))
-            changed = True
-    if not changed:
-        return []
-    t = 0.0
-    for i, clip in enumerate(v1):
-        overlap = clip.transition_in.duration_seconds if (
-            i and clip.transition_in.type == "crossfade") else 0.0
-        clip.timeline_start_seconds = round(t - overlap, 4)
-        t = clip.timeline_start_seconds + clip.timeline_duration
-    kept: list[PlanClip] = []
-    warnings: list[str] = []
-    for clip in plan.clips:
-        if clip.track != Track.V1 and clip.timeline_start_seconds >= t - 0.25:
-            warnings.append(f"{clip.id} removed: it started after the new program end")
-            continue  # relayout's rule: nothing may start in the last 0.25 s
-        if clip.track != Track.V1 and clip.timeline_end_seconds > t + 1e-6:
-            warnings.append(f"{clip.id} shortened to end with the program")
-            clip.source_end_seconds = round(
-                clip.source_start_seconds + (t - clip.timeline_start_seconds) * clip.speed, 4)
-            clip.fade_out_seconds = min(clip.fade_out_seconds, clip.timeline_duration)
-        kept.append(clip)
-    plan.clips = kept
-    return warnings
 
 
 def _enrich(ws: Workspace, original: EditPlan, draft: EditPlan, diff: PlanDiff) -> None:

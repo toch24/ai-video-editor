@@ -2,12 +2,15 @@ Personal AI Video Editor — Implementation Plan
 
 Implementation status
 
-Milestones 0-8 are implemented. Last full check run (from the repository root):
-.venv/bin/ruff check src tests -> All checks passed; .venv/bin/mypy -> no issues in 68 source files;
-.venv/bin/python -m pytest -q -W ignore::DeprecationWarning -> 149 passed. An end-to-end CLI smoke test on
+Milestones 0-8 are implemented. Last full check run (from the repository root, after the real-media,
+pause-tightening and FCP XML speed work below): .venv/bin/ruff check src tests scripts -> All checks passed;
+.venv/bin/mypy -> no issues in 70 source files; .venv/bin/python -m pytest -q -W ignore::DeprecationWarning ->
+353 passed, 18 skipped (the skips are the opt-in realmedia tests); opt-in real-media tests (.venv/bin/python -m pytest -m realmedia tests/realmedia, after
+`python scripts/fetch_sample_media.py`) -> 18 passed. An end-to-end CLI smoke test on
 synthetic media (two reference projects, one new project) ran import, profile build, plan, render (QA PASS),
 plan edit, profile learn, re-plan, export and eval. The sections below are the original spec; this section
-records what exists and what is not yet met. Test files are under tests/unit and tests/integration.
+records what exists and what is not yet met. Test files are under tests/unit, tests/integration and
+tests/realmedia.
 
 Important: the milestone 8 criterion "demonstrate whether personalization improves over the generic baseline"
 is NOT met. The evaluation harness runs and reports (smoke run: n=2 synthetic holdouts, reported as
@@ -92,7 +95,50 @@ Known limitations (carried into section 18)
     transition offsets.
   - EvaluationRecord has no params field (needs a storage schema change).
   - The planner can still pick a rejected clip when the project has too few distinct shots.
-  - FCP XML and FCPX export drop clip speed; FCPX export drops transitions.
+  - FCPX export drops clip speed and transitions. FCP 7 XML speed ramps and reverse playback are imported at
+    average speed / forward (constant speed round-trips via Time Remap).
+  - FCP 7 XML export declares the sequence timebase on every <file>, even for sources at another rate
+    (not verified in a real NLE).
+  - Only the first audio stream of a multi-stream file is analysed and rendered.
+
+Real-media testing (round 3)
+  Built: scripts/fetch_sample_media.py downloads 21 pinned, hash-checked sample files (about 50 MB) into
+  data/samples (git-ignored) with a manifest of URL, licence and attribution; `--verify-only` never uses the
+  network, `--permissive-only` skips the fair-use/CC-BY-NC test material. tests/realmedia/test_real_samples.py
+  holds opt-in tests (marker `realmedia`, skipped unless selected with `-m realmedia` or AVE_REALMEDIA=1 and
+  the samples exist); tests/realmedia/test_media_quirks.py rebuilds each real-world quirk from synthetic files
+  and runs in the default suite. Results and timings: docs/real-media-testing.md.
+  Fixed from real media: numpy beat tracker reported half tempo on real drum tracks (now numpy-dp-v2, meter
+  check, beats on the attack); audio starting after the video was analysed and rendered early (decoded and
+  rendered on the file clock); audio shorter than the picture leaves a marked silent tail; VFR files get a
+  standard nominal fps instead of their average; anamorphic (non-square SAR) footage is sampled, thumbnailed
+  and rendered at its display shape; interlaced files that OpenCV decodes as one frozen image fall back to the
+  ffmpeg segmenter; frames and render intermediates inside the last GOP of an MPEG-TS file are decoded by
+  decoding from the start; QA no longer flags silence from sources without sound and warns about frozen
+  picture; older catalog records are re-probed on the next `ave ingest`.
+  Not met: the samples are small (11 videos, 3 music tracks, 1 speech recording); no real phone VFR, HDR,
+  10-bit, 4K or long-form footage; cut ground truth is PySceneDetect's own goldens plus manual checks; plain
+  `.ts` files are not ingested (only .mts/.m2ts).
+
+Pause tightening (round 3)
+  Built: profiles measure pauses kept inside speech clips and pauses cut out of a take with a jump cut
+  (kept_pause, removed_pause, max_kept_pause, with provenance and confidence; report rows "Pauses kept inside
+  speech", "Pauses cut out (jump cut)", "Longest kept pause"). The baseline planner splits speech clips at
+  pauses longer than the creator's maximum (explicit preference `ave profile prefs --max-pause` > profile >
+  labelled default 0.8 s), only between transcript segments, keeping the creator's lead-in/tail at each cut;
+  word timings or reliable silence ranges set where speech starts and ends. Selection budgets count lengths
+  after tightening. Tests: tests/unit/test_speech_pauses.py, tests/integration/test_speech_pause_render.py.
+  Not met: the LLM planner does not tighten pauses; no cut inside a transcript segment; unit outer edges and
+  filler words are not yet trimmed to word timings; silence reliability rules tested only on synthetic media.
+
+FCP 7 XML speed and plan checks (round 3)
+  Built: fcp_xml export writes clip speed as Premiere's Time Remap filter (retimed in/out) on V1, V2 and the
+  A1 sound copy; import reads Time Remap back into media time (ramps at average speed, reverse as forward, 0%
+  or unreadable speed at 1x, each with a warning). An untouched fcp_xml export re-imports with no speed or trim
+  corrections. export_plan validates the plan first. Render numeric limits (size, fps, loudness, gains, fades)
+  are part of validate_plan, so `ave plan validate` catches them before a render; the CLI lists each
+  validation error. Tests: tests/integration/test_interchange_fcp_speed.py, tests/unit/test_cleanup_round3.py,
+  tests/unit/test_cli_round3.py. Not verified: Time Remap import/export in a real Premiere or Resolve.
 
 1. Product goal
 
@@ -856,12 +902,14 @@ Milestones 0-8 are implemented (see "Implementation status" above). Follow-ups i
 2. Strict leave-one-out for the corrections condition: add an exclude_project_ids filter to preferences.learn and load_examples, and recompute adjustments per evaluation run.
 3. Decide the avoid-list policy for user corrections: keep the validation error or downgrade it to a warning for planner.name in {revision, nle_reimport}.
 4. CLIP/SigLIP embedding adapter behind the existing embedding reference, optional extra, with failure falling back to current retrieval.
-5. Word-level cut refinement for speech: use word timestamps from the transcriber to trim filler and tighten padding, instead of sentence-level cuts only.
-6. OTIO speed fidelity: carry speed ramps through FCP XML / FCPX export and re-import (currently dropped there).
+5. Word-level cut refinement for speech: partly done (pauses longer than the creator's maximum are cut between transcript segments). Still to do: trim speech unit outer edges and filler words to word timings, cut long pauses inside one long segment, and apply pause tightening in the LLM planner (planning/llm.py draft_to_placements, after checking that V2 positions and the duration budget still hold).
+6. OTIO speed fidelity: constant speed now round-trips through FCP 7 XML (Premiere Time Remap); still missing: FCPX speed (timeMap/conform-rate), and speed ramps/reverse anywhere (imported as average speed / forward). Verify Time Remap in a real Premiere/Resolve and declare each <file>'s own rate in FCP 7 XML.
 7. Validate the Anthropic provider against the live API in an opt-in test (skipped without a key) and add a mocked-SDK unit test for request construction, refusal and max_tokens handling.
 8. Timeline adapters cleanup: expose clip metadata hints and transition in/out offsets on RawClip so feedback/diff.py can drop its second OTIO read.
 9. Store evaluation parameters (EvaluationRecord.params) with a schema bump.
 10. Better handling of scarce footage: when the planner must reuse a previously rejected clip, surface it prominently in the plan summary.
+10a. Real media beyond the current samples: phone VFR, HDR/10-bit, 4K and long-form footage, plain `.ts` ingest, a choice of audio stream for multi-stream files, and a first-class sample-aspect-ratio field on MediaAsset so orientation inference (planning/context.py) uses the true display shape of anamorphic SD.
+10b. Speech plans whose target is shorter than one unsplittable sentence fail validation under the default strict duration; the speech planner should lower its budget or warn instead.
 11. Only after 1 shows a clear baseline and enough corrections exist: consider fine-tuning, with held-out evaluation (section 13). Do not build a web frontend before step 1 shows value.
 
 Working rules from section 17 still apply to every follow-up: smallest end-to-end slice, tests for behavior and failure cases, report exact commands and results, never fake data or results.

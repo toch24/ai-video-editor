@@ -173,6 +173,12 @@ class ProfileStatistics(BaseModel):
     jump_cut_cover_rate: Stat | None = None  # share of jump cuts hidden under a cutaway
     speech_padding_pre: DistStat | None = None
     speech_padding_post: DistStat | None = None
+    # Pause tightening (timeline seconds): pauses left inside a speech clip, pauses the
+    # creator cut out of a take with a jump cut (their original length), and the longest
+    # pause they keep, inferred from both.
+    kept_pause: DistStat | None = None
+    removed_pause: DistStat | None = None
+    max_kept_pause: Stat | None = None
     intro_speech_ratio: Stat | None = None
     source_selectivity: Stat | None = None
     video_track_count: Stat | None = None
@@ -203,6 +209,8 @@ class ExplicitPreferences(BaseModel):
     loudness_target_lufs: float | None = None
     min_shot_seconds: float | None = None
     max_shot_seconds: float | None = None
+    # Longest pause to keep inside speech; longer ones are cut out with a jump cut.
+    max_pause_seconds: float | None = Field(default=None, gt=0)
     driver: EditDriver | None = None
     ordering: Ordering | None = None
     notes: str | None = None

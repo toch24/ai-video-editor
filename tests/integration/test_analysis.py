@@ -141,7 +141,7 @@ def test_numpy_beat_tracker_matches_click_track(ws, media_dir: Path) -> None:
         bpm2, beats, onsets, method = beat_analysis(y, 22050)
     finally:
         audio_mod.has_package = original
-    assert method == "numpy-dp-v1"
+    assert method == audio_mod.BEAT_METHOD == "numpy-dp-v2"
     assert bpm2 is not None and abs(bpm2 - 100) < 2
     gaps = np.diff(beats)
     assert abs(float(np.median(gaps)) - 0.6) < 0.03

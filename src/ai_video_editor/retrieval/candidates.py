@@ -14,6 +14,7 @@ carries a plain-language explanation plus evidence ids.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -262,13 +263,20 @@ class CandidatePool:
                 best_start, best_score = start, score
         return best_start, best_start + length
 
-    def sentence_trim(self, cand: Candidate, max_length: float) -> tuple[float, float]:
-        """Longest prefix of whole sentences that fits ``max_length`` (at least one)."""
+    def sentence_trim(self, cand: Candidate, max_length: float, *,
+                      length: Callable[[float, float], float] | None = None
+                      ) -> tuple[float, float]:
+        """Longest prefix of whole sentences that fits ``max_length`` (at least one).
+
+        ``length(start, end)`` measures a prefix (default: its source duration), e.g. its
+        length once long pauses are cut out.
+        """
         if not cand.sentences:
             return cand.source_start, min(cand.source_end, cand.source_start + max_length)
+        measure = length or (lambda s, e: e - s)
         end = cand.sentences[0][1]
         for _, s_end in cand.sentences:
-            if s_end - cand.source_start <= max_length:
+            if measure(cand.source_start, s_end) <= max_length:
                 end = s_end
         return cand.source_start, end
 

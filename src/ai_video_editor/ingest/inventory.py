@@ -26,6 +26,7 @@ from ai_video_editor.domain.models import (
 )
 from ai_video_editor.errors import MediaError, ToolMissingError
 from ai_video_editor.media.ffmpeg import FFmpeg, parse_rate
+from ai_video_editor.media.timebase import standard_rate
 from ai_video_editor.workspace import Workspace, is_within, normalize_path
 
 VIDEO_EXTENSIONS = {
@@ -36,6 +37,8 @@ AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 HASH_METHOD = "sha256-sampled-v1"
+# Version of the facts apply_probe records; an older record is re-probed on ingest.
+PROBE_VERSION = 2
 _CHUNK = 4 * 1024 * 1024
 
 
@@ -72,8 +75,64 @@ def _parse_time(value: str | None) -> datetime | None:
     return None
 
 
-def apply_probe(asset: MediaAsset, data: dict[str, Any]) -> None:
-    """Fill technical metadata on ``asset`` from ffprobe JSON."""
+INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
+# A frame rate within this relative distance of a standard rate is that rate (phones
+# report e.g. 29.87 average for nominal 29.97/30 footage).
+_NEAR_STANDARD = 0.02
+
+
+def choose_frame_rate(avg: float | None, nominal: float | None) -> tuple[float | None, bool]:
+    """The frame grid to edit ``avg``/``nominal`` (ffprobe avg/r_frame_rate) footage on.
+
+    Returns ``(fps, variable)``. Constant-rate files report the same value twice. For
+    variable-frame-rate files (phones, screen recordings, edited trailers) the average is
+    an arbitrary number like 16.44 that no timeline can use; the nominal rate is used when
+    it is a standard rate, otherwise the standard rate nearest the average. Timebase-like
+    nominal rates (90000, 1000 fps in Matroska) are never used.
+    """
+    if avg is None and nominal is None:
+        return None, False
+    if avg is None or nominal is None:
+        return avg or nominal, False
+    variable = abs(avg - nominal) / max(nominal, 1e-9) > 0.001
+    if not variable:
+        return avg, False
+    for candidate in (
+        standard_rate(avg),
+        standard_rate(nominal) if nominal <= 240 else None,  # not a 90 kHz/1 kHz timebase
+        standard_rate(avg, tolerance=avg * _NEAR_STANDARD),
+    ):
+        if candidate is not None:
+            return float(candidate), True
+    return (nominal if nominal <= 240 else avg), True
+
+
+def _sar(value: str | None) -> tuple[int, int] | None:
+    if not value or value in ("N/A", "0:1", "1:1"):
+        return None
+    num, _, den = value.partition(":")
+    try:
+        n, d = int(num), int(den)
+    except ValueError:
+        return None
+    return (n, d) if n > 0 and d > 0 else None
+
+
+def _start(stream: dict[str, Any] | None) -> float | None:
+    value = (stream or {}).get("start_time")
+    try:
+        return float(value) if value not in (None, "N/A") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def apply_probe(asset: MediaAsset, data: dict[str, Any]) -> dict[str, Any]:
+    """Fill technical metadata on ``asset`` from ffprobe JSON.
+
+    Returns probe facts the asset model has no field for (pixel aspect, display size,
+    interlacing, variable frame rate, stream start offsets, extra audio streams); ingest
+    stores them as the ``probe`` stage detail.
+    """
     streams = data.get("streams", [])
     fmt = data.get("format", {})
     video = next(
@@ -84,7 +143,9 @@ def apply_probe(asset: MediaAsset, data: dict[str, Any]) -> None:
         ),
         None,
     )
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    audio = audios[0] if audios else None
+    facts: dict[str, Any] = {"probe_version": PROBE_VERSION}
 
     durations = [fmt.get("duration")] + [s.get("duration") for s in (video, audio) if s]
     duration = next((float(d) for d in durations if d not in (None, "N/A")), None)
@@ -94,9 +155,13 @@ def apply_probe(asset: MediaAsset, data: dict[str, Any]) -> None:
     if video:
         asset.width = video.get("width")
         asset.height = video.get("height")
-        asset.fps = parse_rate(video.get("avg_frame_rate")) or parse_rate(
-            video.get("r_frame_rate")
-        )
+        avg = parse_rate(video.get("avg_frame_rate"))
+        nominal = parse_rate(video.get("r_frame_rate"))
+        asset.fps, variable = choose_frame_rate(avg, nominal)
+        facts["frame_rate_mode"] = "vfr" if variable else "cfr"
+        if variable:
+            facts["avg_frame_rate"] = avg
+            facts["r_frame_rate"] = nominal
         asset.video_codec = video.get("codec_name")
         rotation = 0
         for side in video.get("side_data_list", []) or []:
@@ -105,11 +170,27 @@ def apply_probe(asset: MediaAsset, data: dict[str, Any]) -> None:
         if not rotation and video.get("tags", {}).get("rotate"):
             rotation = int(float(video["tags"]["rotate"]))
         asset.rotation = rotation
+        sar = _sar(video.get("sample_aspect_ratio"))
+        if sar and asset.width and asset.height:
+            facts["sample_aspect_ratio"] = f"{sar[0]}:{sar[1]}"
+            facts["display_width"] = int(round(asset.width * sar[0] / sar[1] / 2)) * 2
+            facts["display_height"] = int(asset.height)
+        field_order = video.get("field_order")
+        if field_order and field_order not in ("unknown", "progressive"):
+            facts["field_order"] = field_order
+            facts["interlaced"] = field_order in INTERLACED_FIELD_ORDERS
+        if _start(video) is not None:
+            facts["video_start"] = _start(video)
     if audio:
         asset.audio_codec = audio.get("codec_name")
         asset.audio_channels = audio.get("channels")
         rate = audio.get("sample_rate")
         asset.audio_sample_rate = int(rate) if rate else None
+        if _start(audio) is not None:
+            facts["audio_start"] = _start(audio)
+        if len(audios) > 1:
+            # Analysis and rendering use the first audio stream only.
+            facts["audio_streams"] = len(audios)
 
     tags: dict[str, str] = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
     for stream in streams:
@@ -119,6 +200,23 @@ def apply_probe(asset: MediaAsset, data: dict[str, Any]) -> None:
         tags.get("com.apple.quicktime.creationdate") or tags.get("creation_time")
     )
     asset.start_timecode = tags.get("timecode")
+    return facts
+
+
+def display_dimensions(asset: MediaAsset) -> tuple[int, int] | None:
+    """Displayed picture size: pixel aspect ratio (from the probe facts) and rotation applied.
+
+    ``MediaAsset.display_size`` only applies rotation; anamorphic footage (DV, PAL/NTSC
+    SD, some broadcast and drone files) would otherwise be treated as squeezed.
+    """
+    probe = asset.analysis.get("probe")
+    detail = probe.detail if probe is not None else {}
+    width, height = detail.get("display_width"), detail.get("display_height")
+    if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
+        return asset.display_size
+    if abs(asset.rotation) % 180 == 90:
+        return height, width
+    return width, height
 
 
 @dataclass
@@ -221,6 +319,8 @@ def ingest_path(
             and asset.size_bytes == stat.st_size
             and asset.mtime == stat.st_mtime
             and asset.stage_complete("probe")
+            # Records from before the current probe facts are re-probed (analysis kept).
+            and asset.analysis["probe"].detail.get("probe_version") == PROBE_VERSION
             # A file that came back (or was repaired) must be re-evaluated, not left flagged.
             and asset.status not in (AssetStatus.MISSING, AssetStatus.UNREADABLE)
             and (role is None or asset.role == role)
@@ -261,14 +361,16 @@ def ingest_path(
                 raise MediaError(
                     f"symlink points outside the media roots: {normalize_path(path)}"
                 )
-            apply_probe(asset, ff.probe(path))
+            facts = apply_probe(asset, ff.probe(path))
             if not asset.has_video and not asset.has_audio:
                 raise MediaError("no audio or video streams")
             if asset.duration_seconds is None or asset.duration_seconds <= 0:
                 raise MediaError("could not determine a positive duration")
             asset.content_hash = content_hash(path)
             asset.hash_method = HASH_METHOD
-            asset.analysis["probe"] = StageResult(status=StageStatus.COMPLETE, method="ffprobe")
+            asset.analysis["probe"] = StageResult(
+                status=StageStatus.COMPLETE, method="ffprobe", detail=facts
+            )
         except ToolMissingError:
             raise
         except (MediaError, OSError, ValueError) as exc:
@@ -329,4 +431,3 @@ def mark_duplicates(ws: Workspace, project_id: str) -> list[str]:
             duplicates.append(dup.path)
     ws.repo.save_many(changed)
     return duplicates
-

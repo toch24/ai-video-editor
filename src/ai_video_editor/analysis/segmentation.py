@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
+import numpy as np
+
 from ai_video_editor.config import Settings
 from ai_video_editor.errors import MediaError
 from ai_video_editor.media.ffmpeg import FFmpeg
@@ -62,7 +64,73 @@ def normalize_segments(
     return out
 
 
-def detect_with_scenedetect(path: Path, threshold: float, min_seconds: float) -> list[float]:
+class StuckDecodeError(MediaError):
+    """PySceneDetect's decoder returned one unchanging image for a file whose picture moves."""
+
+
+class DecodeWatcher:
+    """A no-op scene detector that remembers whether every decoded frame was identical.
+
+    OpenCV's bundled FFmpeg (opencv-python 5.0) cannot convert interlaced MPEG-2: the
+    conversion fails and every "frame" is the same unwritten buffer (black, or leftovers
+    of earlier OpenCV work), so no cut is ever found. Riding along in the same decode pass
+    costs one comparison per downscaled frame.
+    """
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self.constant = True
+        self._first: np.ndarray | None = None
+
+    def process_frame(self, *args: object) -> list[object]:
+        frame = args[-1]
+        self.frames += 1
+        if self.constant and isinstance(frame, np.ndarray):
+            if self._first is None:
+                self._first = frame.copy()
+            elif frame.shape != self._first.shape or not np.array_equal(frame, self._first):
+                self.constant = False
+                self._first = None
+        return []
+
+    # The rest of PySceneDetect's detector interface (0.6 and 0.7).
+    stats_manager = None
+
+    def get_metrics(self) -> list[str]:
+        return []
+
+    def post_process(self, *_args: object) -> list[object]:
+        return []
+
+    @property
+    def event_buffer_length(self) -> int:
+        return 0
+
+    def is_processing_required(self, *_args: object) -> bool:
+        return True
+
+    def stats_manager_required(self) -> bool:
+        return False
+
+
+def _picture_changes(ff: FFmpeg, path: Path, duration: float | None) -> bool:
+    """Whether ffmpeg decodes a changing picture from a few spread-out frames."""
+    fps = 8.0 / max(duration or 8.0, 1.0)
+    first: np.ndarray | None = None
+    for i, frame in enumerate(ff.iter_gray_frames(path, fps=fps, width=64, height=36)):
+        if first is None:
+            first = frame.astype(np.int16)
+        elif float(np.abs(frame.astype(np.int16) - first).mean()) > 2.0:
+            return True
+        if i >= 10:
+            break
+    return False
+
+
+def detect_with_scenedetect(
+    path: Path, threshold: float, min_seconds: float, *, ff: FFmpeg | None = None,
+    duration: float | None = None,
+) -> list[float]:
     from scenedetect import ContentDetector, SceneManager, open_video
 
     video = open_video(str(path))
@@ -72,8 +140,16 @@ def detect_with_scenedetect(path: Path, threshold: float, min_seconds: float) ->
     manager.add_detector(
         ContentDetector(threshold=threshold, min_scene_len=max(1, int(round(min_seconds * fps))))
     )
+    watcher = DecodeWatcher()
+    manager.add_detector(watcher)
     manager.detect_scenes(video=video, show_progress=False)
     scenes = manager.get_scene_list()
+    if watcher.constant and watcher.frames > 1 and _picture_changes(ff or FFmpeg(), path,
+                                                                    duration):
+        raise StuckDecodeError(
+            f"PySceneDetect decoded {watcher.frames} identical frames from {path.name}, "
+            "whose picture changes (an OpenCV decoder limitation, e.g. interlaced video)"
+        )
     # PySceneDetect 0.7 exposes ``seconds``; 0.6 only has ``get_seconds()``.
     return [
         float(start.seconds) if hasattr(start, "seconds") else start.get_seconds()
@@ -95,6 +171,11 @@ def detect_with_ffmpeg(ff: FFmpeg, path: Path, threshold: float) -> list[float]:
         timeout=None,
     )
     return [float(m.group(1)) for m in _PTS_RE.finditer(proc.stderr)]
+
+
+def _ffmpeg_threshold(settings: Settings) -> float:
+    # Map the PySceneDetect-style threshold (default 27) onto ffmpeg's 0..1 scene score.
+    return min(max(settings.scene_threshold / 90.0, 0.05), 0.9)
 
 
 def fixed_windows(duration: float, window: float) -> list[float]:
@@ -121,10 +202,16 @@ def segment_media(
     if method == "scenedetect":
         if not has_package("scenedetect"):
             raise MediaError("segmenter 'scenedetect' requested but PySceneDetect is not installed")
-        cuts = detect_with_scenedetect(path, settings.scene_threshold, settings.min_shot_seconds)
+        try:
+            cuts = detect_with_scenedetect(
+                path, settings.scene_threshold, settings.min_shot_seconds, ff=ff,
+                duration=duration,
+            )
+        except StuckDecodeError:
+            method = "ffmpeg"  # recorded as the method actually used
+            cuts = detect_with_ffmpeg(ff, path, _ffmpeg_threshold(settings))
     elif method == "ffmpeg":
-        # Map the PySceneDetect-style threshold (default 27) onto ffmpeg's 0..1 scene score.
-        cuts = detect_with_ffmpeg(ff, path, min(max(settings.scene_threshold / 90.0, 0.05), 0.9))
+        cuts = detect_with_ffmpeg(ff, path, _ffmpeg_threshold(settings))
     elif method == "fixed":
         cuts = fixed_windows(duration, settings.max_segment_seconds)
     elif method == "none":

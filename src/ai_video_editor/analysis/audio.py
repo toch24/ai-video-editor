@@ -8,6 +8,7 @@ the profile builder compares cut/beat alignment against chance before using it.
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,8 @@ LOUDNESS_SR = 16000
 HOP_SECONDS = 0.1
 BEAT_SR = 22050
 MAX_BEAT_SECONDS = 20 * 60
+# v2: audio decoded on the file timeline (late starts and gaps padded with silence).
+LOUDNESS_METHOD = "rms-stream-v2"
 
 
 def loudness_curve(
@@ -64,19 +67,57 @@ def silence_ranges(
 # ---------------------------------------------------------------- built-in beat tracker
 
 
-def onset_envelope(y: np.ndarray, sr: int, n_fft: int = 2048, hop: int = 512) -> np.ndarray:
-    """Spectral-flux onset strength (log magnitude, half-wave rectified)."""
+N_MELS = 64
+MEL_FMIN = 30.0
+BEAT_METHOD = "numpy-dp-v2"
+# Where an attack lands in the analysis window when its log-power flux peaks: about 73%
+# of the way in (measured on clicks and drum hits, n_fft=2048 at 22.05 kHz), so frame k
+# reports an attack at k * hop + ATTACK_POSITION * n_fft samples.
+ATTACK_POSITION = 0.734
+
+
+@functools.lru_cache(maxsize=8)
+def _mel_filterbank(sr: int, n_fft: int, n_mels: int = N_MELS,
+                    fmin: float = MEL_FMIN) -> np.ndarray:
+    """Triangular mel filters (HTK mel scale), shape ``(n_mels, n_fft // 2 + 1)``."""
+    def hz_to_mel(f: np.ndarray | float) -> np.ndarray:
+        return 2595.0 * np.log10(1.0 + np.asarray(f) / 700.0)
+
+    edges = 700.0 * (10 ** (np.linspace(hz_to_mel(fmin), hz_to_mel(sr / 2), n_mels + 2)
+                            / 2595.0) - 1.0)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    bank = np.zeros((n_mels, freqs.size))
+    for i in range(n_mels):
+        lo, mid, hi = edges[i], edges[i + 1], edges[i + 2]
+        bank[i] = np.maximum(0.0, np.minimum((freqs - lo) / (mid - lo), (hi - freqs) / (hi - mid)))
+    return bank
+
+
+def onset_envelope(
+    y: np.ndarray, sr: int, n_fft: int = 2048, hop: int = 512, *, chunk_frames: int = 2048
+) -> np.ndarray:
+    """Spectral-flux onset strength on a log-power mel spectrogram (mean over bands).
+
+    Log-power mel bands weigh a quiet hi-hat or snare almost as much as a loud kick, so
+    beat-level pulses are not drowned by bar-level accents (the linear-magnitude flux
+    used before made real drum tracks look half as fast). Frames are processed in blocks
+    of ``chunk_frames`` so long music never builds one huge frame matrix.
+    """
     if y.size < n_fft:
         y = np.pad(y, (0, n_fft - y.size))
     n_frames = 1 + (y.size - n_fft) // hop
-    idx = np.arange(n_fft)[None, :] + hop * np.arange(n_frames)[:, None]
-    frames = y[idx] * np.hanning(n_fft)[None, :]
-    mag = np.log1p(10.0 * np.abs(np.fft.rfft(frames, axis=1)))
-    flux = np.maximum(np.diff(mag, axis=0), 0.0).sum(axis=1)
-    env = np.concatenate([[0.0], flux])
-    # Remove slow trends so sustained loudness does not look like onsets.
-    kernel = np.ones(16) / 16.0
-    env = np.maximum(env - np.convolve(env, kernel, mode="same"), 0.0)
+    window = np.hanning(n_fft)
+    bank = _mel_filterbank(sr, n_fft)
+    mel_db = np.empty((n_frames, bank.shape[0]), dtype=np.float32)
+    offsets = np.arange(n_fft)[None, :]
+    for first in range(0, n_frames, max(1, chunk_frames)):
+        last = min(n_frames, first + max(1, chunk_frames))
+        frames = y[offsets + hop * np.arange(first, last)[:, None]] * window
+        power = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+        mel_db[first:last] = 10.0 * np.log10(np.maximum(power @ bank.T, 1e-10))
+    mel_db = np.maximum(mel_db, float(np.max(mel_db)) - 80.0)  # 80 dB range, like librosa
+    flux = np.maximum(np.diff(mel_db, axis=0), 0.0).mean(axis=1)
+    env = np.concatenate([[0.0], flux]).astype(np.float64)
     std = env.std()
     return env / std if std > 0 else env
 
@@ -84,6 +125,13 @@ def onset_envelope(y: np.ndarray, sr: int, n_fft: int = 2048, hop: int = 512) ->
 def estimate_tempo(
     env: np.ndarray, fps: float, min_bpm: float = 60.0, max_bpm: float = 200.0
 ) -> tuple[float | None, float]:
+    """Global tempo from the onset autocorrelation, with Ellis's (2007) meter check.
+
+    A pulse with period T also correlates at 2T, so the raw autocorrelation peak often
+    sits on the bar-level pulse (half the tempo). Each candidate lag is therefore scored
+    together with its duple (TPS2) or triple (TPS3) multiple, after a log-normal tempo
+    prior centred on 120 BPM; the stronger meter decides.
+    """
     if env.size < 8:
         return None, 0.0
     x = env - env.mean()
@@ -92,24 +140,32 @@ def estimate_tempo(
     ac = np.fft.irfft(spec * np.conj(spec))[: x.size]
     if ac[0] <= 0:
         return None, 0.0
-    ac = ac / ac[0]
+    ac = np.maximum(ac / ac[0], 0.0)
     min_lag = max(1, int(np.floor(60.0 * fps / max_bpm)))
     max_lag = min(x.size - 1, int(np.ceil(60.0 * fps / min_bpm)))
     if max_lag <= min_lag:
         return None, 0.0
+    all_lags = np.arange(1, x.size)
+    weighted = np.zeros(x.size + 1)
+    weighted[1:x.size] = ac[1:] * np.exp(
+        -0.5 * np.log2(60.0 * fps / all_lags / 120.0) ** 2)
+
+    def at(idx: np.ndarray) -> np.ndarray:
+        return weighted[np.clip(idx, 0, weighted.size - 1)]
+
     lags = np.arange(min_lag, max_lag + 1)
-    bpms = 60.0 * fps / lags
-    prior = np.exp(-0.5 * (np.log2(bpms / 120.0) / 1.0) ** 2)
-    weighted = ac[lags] * prior
-    best = int(np.argmax(weighted))
+    tps2 = at(lags) + 0.5 * at(2 * lags) + 0.25 * (at(2 * lags - 1) + at(2 * lags + 1))
+    tps3 = at(lags) + 0.33 * (at(3 * lags) + at(3 * lags - 1) + at(3 * lags + 1))
+    score = tps2 if tps2.max() >= tps3.max() else tps3
+    best = int(np.argmax(score))
     # Parabolic interpolation around the autocorrelation peak for sub-frame precision.
     lag = float(lags[best])
     if 0 < best < len(lags) - 1:
         a, b, c = ac[lags[best] - 1], ac[lags[best]], ac[lags[best] + 1]
         denom = a - 2 * b + c
         if denom != 0:
-            lag += 0.5 * (a - c) / denom
-    return 60.0 * fps / lag, float(max(ac[lags[best]], 0.0))
+            lag += float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+    return 60.0 * fps / lag, float(ac[lags[best]])
 
 
 def track_beats(env: np.ndarray, fps: float, bpm: float, tightness: float = 100.0) -> np.ndarray:
@@ -172,19 +228,17 @@ def beat_analysis(y: np.ndarray, sr: int) -> tuple[float | None, list[float], li
         onsets = librosa.onset.onset_detect(y=y, sr=sr, units="time")
         bpm = float(np.atleast_1d(tempo)[0]) if np.size(tempo) else None
         return (bpm or None), [float(b) for b in beats], [float(o) for o in onsets], "librosa"
-    hop = 512
-    env = onset_envelope(y, sr, hop=hop)
+    hop, n_fft = 512, 2048
+    env = onset_envelope(y, sr, n_fft=n_fft, hop=hop)
     fps = sr / hop
     bpm, _conf = estimate_tempo(env, fps)
     if bpm is None:
-        return None, [], [], "numpy-dp-v1"
+        return None, [], [], BEAT_METHOD
     beats = track_beats(env, fps, bpm)
-    offset = 0.5 * 2048 / sr  # frame centre
-    beat_times = [round(float(b) / fps + offset - 0.5 * hop / sr, 4) for b in beats]
-    onset_times = [
-        round(float(o) + offset - 0.5 * hop / sr, 4) for o in pick_onsets(env, fps)
-    ]
-    return bpm, beat_times, onset_times, "numpy-dp-v1"
+    offset = ATTACK_POSITION * n_fft / sr
+    beat_times = [round(float(b) / fps + offset, 4) for b in beats]
+    onset_times = [round(float(o) + offset, 4) for o in pick_onsets(env, fps)]
+    return bpm, beat_times, onset_times, BEAT_METHOD
 
 
 def analyze_audio(
@@ -197,16 +251,29 @@ def analyze_audio(
     voiced = curve[curve > -70.0]
     mean_db = float(10 * np.log10(np.mean(10 ** (voiced / 10)))) if voiced.size else None
     threshold = max(-50.0, (mean_db if mean_db is not None else -50.0) - 25.0)
+    silences = silence_ranges(curve, HOP_SECONDS, threshold_db=threshold)
+    notes: list[str] = []
+    decoded = curve.size * HOP_SECONDS
+    if asset.has_video and duration - decoded > max(2 * HOP_SECONDS, 0.25):
+        # The audio stream stops before the picture does (camera files, edited exports):
+        # past its end there is nothing to hear.
+        tail_start = round(decoded, 3)
+        if silences and silences[-1][1] >= tail_start - HOP_SECONDS:
+            tail_start = silences.pop()[0]
+        silences.append((tail_start, round(duration, 3)))
+        notes.append(f"audio ends at {decoded:.2f}s, before the {duration:.2f}s picture; "
+                     "the rest is treated as silent")
     features = AudioFeatures(
         id=new_id("aud"),
         media_asset_id=asset.id,
-        method="rms-stream-v1",
+        method=LOUDNESS_METHOD,
         duration_seconds=duration,
         hop_seconds=HOP_SECONDS,
         mean_loudness_db=mean_db,
         peak_db=float(curve.max()) if curve.size else None,
-        silence_ranges=silence_ranges(curve, HOP_SECONDS, threshold_db=threshold),
+        silence_ranges=silences,
         energy_curve_path=str(curve_path),
+        notes=notes,
     )
     if with_beats:
         # Container metadata can understate the real length (VBR MP3 without a header,

@@ -6,11 +6,13 @@ always stored in separately named fields and never mixed.
 
 from __future__ import annotations
 
+import bisect
+import math
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from ai_video_editor.domain.common import Provenance, Record, StageResult, StageStatus, utcnow
 
@@ -153,6 +155,22 @@ class TranscriptSegment(BaseModel):
     no_speech_prob: float | None = None
 
 
+class _LookupCache:
+    """A derived lookup structure kept on a model. It is never part of the model's value:
+    all caches compare equal, so a model that answered a query still equals its copy."""
+
+    __slots__ = ("value",)
+
+    def __init__(self) -> None:
+        self.value: tuple[list[TranscriptSegment], int, list[float], list[float],
+                          list[int]] | None = None
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _LookupCache)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
 class Transcript(Record):
     media_asset_id: str
     language: str | None = None
@@ -160,20 +178,54 @@ class Transcript(Record):
     model: str | None = None
     segments: list[TranscriptSegment] = Field(default_factory=list)
 
+    _index: _LookupCache = PrivateAttr(default_factory=lambda: _LookupCache())
+
+    def _segment_index(self) -> tuple[list[float], list[float], list[int]]:
+        """(starts, running max of ends, original positions), all in start order.
+
+        Built once per segments list (rebuilt when the list object or its length changes;
+        editing a segment's times in place is not detected, so replace the list instead).
+        The list itself is held, not its ``id()``, which a later list could reuse.
+        """
+        segs = self.segments
+        cached = self._index.value
+        if cached is None or cached[0] is not segs or cached[1] != len(segs):
+            order = sorted(range(len(segs)), key=lambda i: segs[i].start)
+            starts = [segs[i].start for i in order]
+            reach: list[float] = []
+            top = -math.inf
+            for i in order:
+                top = max(top, segs[i].end)
+                reach.append(top)
+            cached = (segs, len(segs), starts, reach, order)
+            self._index.value = cached
+        return cached[2], cached[3], cached[4]
+
+    def _overlapping(self, start: float, end: float) -> list[int]:
+        """Positions (in list order) of segments that can overlap [start, end]; O(log n + k)."""
+        if not self.segments or not end > start:
+            return []
+        starts, reach, order = self._segment_index()
+        lo = bisect.bisect_right(reach, start)  # earlier prefixes all end at or before start
+        hi = bisect.bisect_left(starts, end)  # later segments start at or after end
+        return sorted(order[lo:hi])
+
     def speech_seconds_between(self, start: float, end: float) -> float:
         total = 0.0
-        for seg in self.segments:
+        for i in self._overlapping(start, end):
+            seg = self.segments[i]
             overlap = min(end, seg.end) - max(start, seg.start)
             if overlap > 0:
                 total += overlap
         return total
 
     def text_between(self, start: float, end: float) -> str:
-        parts = [
-            seg.text.strip()
-            for seg in self.segments
-            if min(end, seg.end) - max(start, seg.start) > 0.5 * max(seg.end - seg.start, 1e-6)
-        ]
+        parts = []
+        for i in self._overlapping(start, end):
+            seg = self.segments[i]
+            overlap = min(end, seg.end) - max(start, seg.start)
+            if overlap > 0.5 * max(seg.end - seg.start, 1e-6):
+                parts.append(seg.text.strip())
         return " ".join(p for p in parts if p)
 
 

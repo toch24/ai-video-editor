@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,9 +25,10 @@ from typing import Literal
 from ai_video_editor.domain.models import MediaAsset
 from ai_video_editor.domain.plan import EditPlan, PlanClip, Track
 from ai_video_editor.errors import PlanValidationError, RenderError
+from ai_video_editor.media.ffmpeg import AUDIO_ON_FILE_TIMELINE, SQUARE_PIXELS
 from ai_video_editor.media.timebase import frame_index, frames_between
 from ai_video_editor.planning.service import plan_profile
-from ai_video_editor.planning.validation import validate_plan
+from ai_video_editor.planning.validation import render_limit_errors, validate_plan
 from ai_video_editor.rendering.captions import build_cues, speech_ranges, write_srt
 from ai_video_editor.workspace import Workspace
 
@@ -36,12 +36,6 @@ Quality = Literal["draft", "final"]
 CHUNK_SIZE = 30
 OVERLAYS_PER_PASS = 24
 SAMPLE_RATE = 48000
-# Ranges FFmpeg (or a sane mix) accepts; checked before the first encode so a bad value
-# cannot fail the render at the very last step.
-MAX_DIMENSION = 8192
-FPS_RANGE = (1.0, 240.0)
-LOUDNESS_RANGE = (-70.0, -5.0)  # loudnorm's I
-GAIN_RANGE = (-60.0, 24.0)
 
 
 @dataclass(frozen=True)
@@ -103,11 +97,14 @@ def atempo_chain(speed: float) -> str:
 
 
 def _scale_chain(rs: RenderSettings) -> str:
+    """Fit the picture to the output; anamorphic sources go to square pixels first so
+    the fit works on their display shape (a no-op for square or unknown SAR)."""
     w, h = rs.width, rs.height
     if rs.fit == "pad":
-        return (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        return (f"{SQUARE_PIXELS},scale={w}:{h}:force_original_aspect_ratio=decrease,"
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
-    return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+    return (f"{SQUARE_PIXELS},scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},setsar=1")
 
 
 def _escape(text: str, special: str) -> str:
@@ -130,30 +127,6 @@ def _concat_entry(path: Path) -> str:
     if "\n" in text or "\r" in text:
         raise RenderError(f"cannot list a path containing a line break: {text!r}")
     return "file '" + text.replace("'", "'\\''") + "'\n"
-
-
-def render_limit_errors(plan: EditPlan) -> list[str]:
-    """Plan values FFmpeg would reject (or that make no sense to mix) at render time."""
-    errors: list[str] = []
-
-    def check(label: str, value: float, lo: float, hi: float) -> None:
-        if not (math.isfinite(value) and lo <= value <= hi):
-            errors.append(f"{label} is {value} (must be between {lo:g} and {hi:g})")
-
-    out = plan.output
-    check("output width", out.width, 16, MAX_DIMENSION)
-    check("output height", out.height, 16, MAX_DIMENSION)
-    check("output fps", out.fps, *FPS_RANGE)
-    if out.loudness_target_lufs is not None:
-        check("loudness target (LUFS)", out.loudness_target_lufs, *LOUDNESS_RANGE)
-    check("output fade in", out.fade_in_seconds, 0.0, math.inf)
-    check("output fade out", out.fade_out_seconds, 0.0, math.inf)
-    check("music duck (dB)", plan.music_duck_db, GAIN_RANGE[0], 0.0)
-    for clip in plan.clips:
-        check(f"clip {clip.id}: gain (dB)", clip.gain_db, *GAIN_RANGE)
-        check(f"clip {clip.id}: fade in", clip.fade_in_seconds, 0.0, math.inf)
-        check(f"clip {clip.id}: fade out", clip.fade_out_seconds, 0.0, math.inf)
-    return errors
 
 
 @dataclass(frozen=True)
@@ -286,7 +259,7 @@ class Renderer:
             # The stream layout, not just whether source sound is used: a V2 cutaway has no
             # audio stream while a muted V1 clip carries a silent one.
             "audio_stream": audio, "source_audio": audio and clip.use_source_audio and
-            asset.has_audio, "gain": clip.gain_db, "v": 3,
+            asset.has_audio, "gain": clip.gain_db, "v": 4,
         }, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:20]
 
@@ -303,19 +276,54 @@ class Renderer:
         if not src.exists():
             raise RenderError(f"source media missing: {asset.path}")
         src_dur = duration * clip.speed + 2.0 / rs.fps
-        args = ["-y", "-v", "error", "-ss", f"{clip.source_start_seconds:.4f}",
-                "-t", f"{src_dur:.4f}", "-i", str(src)]
+        tmp = out.with_suffix(".part.mkv")
+        self.ff.run(self._intermediate_args(clip, asset, rs, src, tmp, src_dur, duration, frames,
+                                            audio=audio, output_seek=False))
+        if self.ff.video_packet_count(tmp) == 0:
+            # Input seeking into the last GOP of a file without a seek index (MPEG-TS)
+            # decodes nothing yet exits 0; decode from the start and trim instead.
+            result.log.append(f"{clip.id}: input seek gave no frames; decoded from the start")
+            self.ff.run(self._intermediate_args(clip, asset, rs, src, tmp, src_dur, duration,
+                                                frames, audio=audio, output_seek=True))
+            if self.ff.video_packet_count(tmp) == 0:
+                tmp.unlink(missing_ok=True)
+                raise RenderError(f"no frames could be decoded from {asset.filename} at "
+                                  f"{clip.source_start_seconds:.2f}s (clip {clip.id})")
+        tmp.replace(out)
+        result.intermediates_rendered += 1
+        return out
+
+    @staticmethod
+    def _intermediate_args(clip: PlanClip, asset: MediaAsset, rs: RenderSettings, src: Path,
+                           tmp: Path, src_dur: float, duration: float, frames: int, *,
+                           audio: bool, output_seek: bool) -> list[str]:
+        """FFmpeg arguments for one intermediate.
+
+        Normally the source is opened at the clip start (fast input seek). With
+        ``output_seek`` it is decoded from the beginning and the clip is trimmed out in
+        the filters, for files whose input seek decodes nothing. Source audio follows the
+        file's clock (a late start or a gap is padded with silence), so it stays in sync
+        with the picture.
+        """
+        start = clip.source_start_seconds
+        if output_seek:
+            args = ["-y", "-v", "error", "-t", f"{start + src_dur:.4f}", "-i", str(src)]
+            vtrim, atrim = f"trim=start={start:.4f},", f"atrim=start={start:.4f},"
+        else:
+            args = ["-y", "-v", "error", "-ss", f"{start:.4f}", "-t", f"{src_dur:.4f}",
+                    "-i", str(src)]
+            vtrim = atrim = ""
         use_audio = audio and clip.use_source_audio and asset.has_audio
         if audio and not use_audio:
             args += ["-f", "lavfi", "-t", f"{duration:.4f}", "-i",
                      f"anullsrc=r={rs.sample_rate}:cl=stereo"]
-        vf = (f"setpts=(PTS-STARTPTS)/{clip.speed:.6f},{_scale_chain(rs)},fps={rs.fps},"
+        vf = (f"{vtrim}setpts=(PTS-STARTPTS)/{clip.speed:.6f},{_scale_chain(rs)},fps={rs.fps},"
               f"format=yuv420p,tpad=stop_mode=clone:stop_duration={duration:.4f}")
         args += ["-vf", vf, "-map", "0:v:0"]
         if use_audio:
-            tempo = atempo_chain(clip.speed)
             af = ",".join(p for p in [
-                "asetpts=PTS-STARTPTS", tempo, f"aresample={rs.sample_rate}",
+                AUDIO_ON_FILE_TIMELINE, atrim and atrim + "asetpts=PTS-STARTPTS",
+                atempo_chain(clip.speed), f"aresample={rs.sample_rate}",
                 "aformat=sample_fmts=s16:channel_layouts=stereo",
                 f"volume={clip.gain_db:.2f}dB", "apad"] if p)
             args += ["-af", af, "-map", "0:a:0"]
@@ -328,12 +336,7 @@ class Renderer:
             args += ["-c:a", "pcm_s16le", "-ar", str(rs.sample_rate), "-t", f"{duration:.4f}"]
         else:
             args += ["-an"]
-        tmp = out.with_suffix(".part.mkv")
-        args += [str(tmp)]
-        self.ff.run(args)
-        tmp.replace(out)
-        result.intermediates_rendered += 1
-        return out
+        return [*args, str(tmp)]
 
     # ------------------------------------------------------------------ assembly
 

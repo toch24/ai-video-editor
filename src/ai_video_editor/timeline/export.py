@@ -7,8 +7,12 @@ transition centred on a cut at the middle of the overlap, which is how NLEs mode
 What each format keeps (asserted by tests/integration/test_export.py):
 
 - ``otio``: everything.
-- ``fcp_xml`` (Premiere, Resolve): all tracks and transitions; clip speed is dropped by the
-  FCP 7 writer. Each clip carries an ``ave_clip=plan/clip`` comment so re-imports match by id.
+- ``fcp_xml`` (Premiere, Resolve): all tracks, transitions and clip speed. The OTIO FCP 7
+  writer drops effects, so speed is added afterwards the way Premiere writes it: a
+  ``Time Remap`` filter (``effectid`` ``timeremap``, ``speed`` in percent, ``variablespeed``
+  0) on the clipitem, whose ``in``/``out`` are then in retimed frames (source media frame
+  ``in * speed``; see :func:`_write_fcp7`). Each clip carries an ``ave_clip=plan/clip``
+  comment so re-imports match by id.
 - ``fcpx_xml`` (Final Cut): all tracks; transitions and clip speed are dropped by the writer.
   NTSC rates are written with rational frame durations (``1001/30000s``); rates Final Cut's
   OTIO writer has no format for (e.g. 12.5, 48) are refused.
@@ -33,8 +37,13 @@ from ai_video_editor.domain.models import MediaAsset
 from ai_video_editor.domain.plan import EditPlan, PlanClip, Track
 from ai_video_editor.errors import EditorError, PlanValidationError
 from ai_video_editor.media.timebase import is_ntsc
-from ai_video_editor.planning.validation import SAFE_PLAN_ID
-from ai_video_editor.timeline.adapters import FCPX_RATES, exact_rate, rescale_fcpx_times
+from ai_video_editor.planning.validation import SAFE_PLAN_ID, validate_plan
+from ai_video_editor.timeline.adapters import (
+    FCP_TIME_REMAP,
+    FCPX_RATES,
+    exact_rate,
+    rescale_fcpx_times,
+)
 from ai_video_editor.timeline.importer import parse_timecode
 from ai_video_editor.workspace import Workspace
 
@@ -48,19 +57,21 @@ EDL_DIP_MARKER = "DIP TO BLACK"
 FORMAT_INFO = {
     "otio": ("DaVinci Resolve 18.5+ (File > Import > Timeline)", "all tracks, transitions, speed"),
     "fcp_xml": ("Premiere Pro, DaVinci Resolve (FCP 7 XML)",
-                "all tracks and transitions; clip speed is dropped"),
+                "all tracks, transitions, speed (Time Remap)"),
     "fcpx_xml": ("Final Cut Pro", "all tracks; transitions and clip speed are dropped"),
     "edl": ("any NLE (CMX 3600)", "V1 only; dissolves only; speed kept as M2"),
 }
 
 
 def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None,
-               time_rate: float | None = None):
+               time_rate: float | None = None, retimed_source: bool = False):
     """Build the OTIO timeline for ``plan`` on a whole-frame grid.
 
     Every position is converted to integer frames once and V1 is laid out from cut
     boundaries, so rounding can never open gaps or let the clips drift against each other.
     ``time_rate`` labels those frame counts with another rate (see :func:`_write_fcpx`).
+    ``retimed_source`` puts the source start of a sped clip in retimed frames (media
+    offset / speed) instead of media frames, as FCP 7 XML expects (see :func:`_write_fcp7`).
     """
     import opentimelineio as otio
     from opentimelineio.opentime import RationalTime, TimeRange
@@ -88,7 +99,11 @@ def build_otio(ws: Workspace, plan: EditPlan, *, fps: float | None = None,
         """``src_shift`` timeline frames trimmed off the head; ``frames`` = clip duration."""
         asset = assets[c.media_asset_id]
         ref, offset = media_ref(asset)
-        start = fr(offset + c.source_start_seconds) + round(src_shift * c.speed)
+        if retimed_source and abs(c.speed - 1.0) > 1e-6:
+            # Retimed frames advance one per timeline frame, so the head trim adds as is.
+            start = fr(offset) + fr(c.source_start_seconds / c.speed) + src_shift
+        else:
+            start = fr(offset + c.source_start_seconds) + round(src_shift * c.speed)
         clip = otio.schema.Clip(name=asset.filename, media_reference=ref,
                                 source_range=TimeRange(rt(start), rt(frames)))
         if abs(c.speed - 1.0) > 1e-6:
@@ -246,12 +261,73 @@ def _write_fcpx(ws: Workspace, plan: EditPlan, path: Path) -> None:
     path.write_text(xml, encoding="utf-8")
 
 
+def _speed_percent(speed: float) -> str:
+    return f"{speed * 100:.4f}".rstrip("0").rstrip(".")
+
+
+def _time_remap_filter(speed: float, mediatype: str):
+    """A ``<filter>`` holding Premiere's constant-speed ``Time Remap`` effect."""
+    import xml.etree.ElementTree as ET
+
+    filt = ET.Element("filter")
+    effect = ET.SubElement(filt, "effect")
+    for tag, text in (("name", "Time Remap"), ("effectid", FCP_TIME_REMAP),
+                      ("effectcategory", "motion"), ("effecttype", "motion"),
+                      ("mediatype", mediatype)):
+        ET.SubElement(effect, tag).text = text
+    for pid, value, bounds in (("variablespeed", "0", ("0", "1")),
+                               ("speed", _speed_percent(speed), ("-100000", "100000")),
+                               ("reverse", "FALSE", None), ("frameblending", "FALSE", None)):
+        param = ET.SubElement(effect, "parameter", authoringApp="PremierePro")
+        ET.SubElement(param, "parameterid").text = pid
+        ET.SubElement(param, "name").text = pid
+        if bounds:
+            ET.SubElement(param, "valuemin").text = bounds[0]
+            ET.SubElement(param, "valuemax").text = bounds[1]
+        ET.SubElement(param, "value").text = value
+    return filt
+
+
+def add_time_remaps(xml: str, speeds: dict[str, float]) -> str:
+    """Add a ``Time Remap`` filter to every clipitem whose ``ave_clip`` comment is in
+    ``speeds`` (``plan/clip`` -> speed), on video and audio tracks alike."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml)
+    for kind in ("video", "audio"):
+        for item in root.iterfind(f".//sequence/media/{kind}/track/clipitem"):
+            comment = item.findtext("comments/mastercomment1") or ""
+            speed = speeds.get(comment.removeprefix("ave_clip="))
+            if speed is not None:
+                item.append(_time_remap_filter(speed, kind))
+    ET.indent(root, space="    ")
+    head = xml[:xml.index("?>") + 2] + "\n" if xml.startswith("<?xml") else ""
+    return head + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def _write_fcp7(ws: Workspace, plan: EditPlan, path: Path) -> None:
+    """FCP 7 XML through OTIO, with clip speed added as Premiere writes it.
+
+    Premiere and Resolve read a sped clip's ``in``/``out`` in retimed frames (one per
+    timeline frame, media frame = ``in * speed``) next to a ``timeremap`` filter, so sped
+    clips are laid out with retimed source starts and the filter is added to the written
+    XML. ``in`` is a whole retimed frame, so a sped clip's first source frame is within
+    half a programme frame (``speed / 2`` source frames) of the plan's.
+    """
+    import opentimelineio as otio
+
+    xml = otio.adapters.write_to_string(build_otio(ws, plan, retimed_source=True),
+                                        adapter_name="fcp_xml")
+    speeds = {f"{plan.id}/{c.id}": c.speed for c in plan.clips if abs(c.speed - 1.0) > 1e-6}
+    path.write_text(add_time_remaps(xml, speeds) if speeds else xml, encoding="utf-8")
+
+
 def _loss_warnings(plan: EditPlan, fmt: str) -> list[str]:
     """Plan features the chosen format cannot carry."""
     warnings: list[str] = []
     sped = [c.id for c in plan.clips if abs(c.speed - 1.0) > 1e-6]
     moves = [c.id for c in plan.track_clips(Track.V1)[1:] if c.transition_in.type != "cut"]
-    if fmt in ("fcp_xml", "fcpx_xml") and sped:
+    if fmt == "fcpx_xml" and sped:
         warnings.append(f"{fmt} cannot carry clip speed; {len(sped)} clip(s) will play at 1x "
                         f"({', '.join(sped)})")
     if fmt == "fcpx_xml" and moves:
@@ -277,6 +353,13 @@ def export_plan(ws: Workspace, plan: EditPlan, fmt: str, output: Path | None = N
                                   "'_' and '-'")
     if not plan.track_clips(Track.V1):
         raise EditorError(f"plan {plan.id} has no V1 clips to export")
+    # The same checks as a render (catalog assets, project roots, ranges, speeds, V1
+    # layout), so an unknown asset or a malformed plan fails here with every reason
+    # rather than as a KeyError half-way through writing.
+    report = validate_plan(ws, plan)
+    if not report.ok:
+        raise PlanValidationError(f"plan {plan.id} is invalid: " + "; ".join(report.errors),
+                                  report.errors)
     warnings = _loss_warnings(plan, fmt)
     path = ws.ensure_output_path(output or ws.output_path("exports", f"{plan.id}{suffix}"))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +374,9 @@ def export_plan(ws: Workspace, plan: EditPlan, fmt: str, output: Path | None = N
         return path, warnings
     if fmt == "fcpx_xml":
         _write_fcpx(ws, plan, path)
+        return path, warnings
+    if fmt == "fcp_xml":
+        _write_fcp7(ws, plan, path)
         return path, warnings
     otio.adapters.write_to_file(build_otio(ws, plan), str(path), adapter_name=adapter)
     return path, warnings

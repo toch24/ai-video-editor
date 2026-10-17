@@ -18,6 +18,12 @@ import numpy as np
 
 from ai_video_editor.errors import MediaError, ToolMissingError
 
+# Resample anamorphic pictures to square pixels (width * sample aspect ratio), so a frame
+# keeps its displayed shape; a no-op for square or unknown pixel aspect.
+SQUARE_PIXELS = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
+# Pad a late start and gaps with silence so decoded audio follows the file's clock.
+AUDIO_ON_FILE_TIMELINE = "aresample=async=1:min_hard_comp=0.100000:first_pts=0"
+
 
 @dataclass(frozen=True)
 class FFmpeg:
@@ -72,6 +78,24 @@ class FFmpeg:
         except json.JSONDecodeError as exc:
             raise MediaError(f"ffprobe returned invalid JSON for {path.name}") from exc
         return data
+
+    def video_packet_count(self, path: Path, *, timeout: float = 60.0) -> int:
+        """Packets in the first video stream; 0 if there is none or the file is unreadable."""
+        cmd = [self.ffprobe_bin, "-v", "error", "-count_packets", "-select_streams", "v:0",
+               "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except FileNotFoundError as exc:
+            raise ToolMissingError(f"'{self.ffprobe_bin}' is not installed") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise MediaError(f"ffprobe timed out on {path.name}") from exc
+        text = (proc.stdout or "").strip().splitlines()
+        if proc.returncode != 0 or not text:
+            return 0
+        try:
+            return int(text[0].strip().rstrip(","))
+        except ValueError:
+            return 0
 
     # ------------------------------------------------------------------ decoding
 
@@ -152,7 +176,12 @@ class FFmpeg:
         start: float | None = None,
         duration: float | None = None,
     ) -> Iterator[np.ndarray]:
-        """Stream mono float32 PCM in chunks so long media never sits fully in memory."""
+        """Stream mono float32 PCM in chunks so long media never sits fully in memory.
+
+        Sample 0 is file time 0 (or ``start``): an audio stream that starts after the
+        video, or has gaps, is padded with silence (ffmpeg's ``-async 1`` behaviour), so
+        silences, onsets and beats line up with the picture.
+        """
         args = [self.ffmpeg_bin, "-hide_banner", "-nostdin", "-v", "error"]
         if start is not None:
             args += ["-ss", f"{start:.3f}"]
@@ -162,6 +191,8 @@ class FFmpeg:
             "-i",
             str(path),
             "-vn",
+            "-af",
+            AUDIO_ON_FILE_TIMELINE,
             "-ac",
             "1",
             "-ar",
@@ -195,24 +226,18 @@ class FFmpeg:
         return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
     def extract_frame(self, path: Path, at_seconds: float, out: Path, *, width: int) -> Path:
+        """One frame at ``at_seconds``, ``width`` wide at the picture's display aspect."""
         out.parent.mkdir(parents=True, exist_ok=True)
-        self.run(
-            [
-                "-y",
-                "-ss",
-                f"{max(at_seconds, 0.0):.3f}",
-                "-i",
-                str(path),
-                "-frames:v",
-                "1",
-                "-vf",
-                f"scale={width}:-2",
-                "-q:v",
-                "4",
-                str(out),
-            ]
-        )
-        if not out.exists():
+        at = f"{max(at_seconds, 0.0):.3f}"
+        tail = ["-frames:v", "1", "-vf", f"{SQUARE_PIXELS},scale={width}:-2", "-q:v", "4",
+                str(out)]
+        out.unlink(missing_ok=True)
+        # Fast input seek first. In a transport stream (.ts/.mts/.m2ts, no seek index) a
+        # target inside the last GOP decodes nothing; then decode from the start instead.
+        self.run(["-y", "-ss", at, "-i", str(path), *tail], check=False)
+        if not out.exists() or out.stat().st_size == 0:
+            self.run(["-y", "-i", str(path), "-ss", at, *tail])
+        if not out.exists() or out.stat().st_size == 0:
             raise MediaError(f"no frame could be extracted from {path.name} at {at_seconds:.2f}s")
         return out
 

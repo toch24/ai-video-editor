@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ai_video_editor.analysis import audio as audio_mod
 from ai_video_editor.analysis.audio import analyze_audio
 from ai_video_editor.analysis.segmentation import segment_media
 from ai_video_editor.analysis.transcription import Transcriber, build_transcribers, find_sidecar
@@ -30,6 +31,8 @@ from ai_video_editor.domain.models import (
     Transcript,
 )
 from ai_video_editor.errors import PathNotAllowedError, ProviderError, ToolMissingError
+from ai_video_editor.ingest.inventory import display_dimensions
+from ai_video_editor.tools import has_package
 from ai_video_editor.workspace import Workspace
 
 STAGES = ("segments", "visual", "transcript", "audio")
@@ -55,21 +58,34 @@ def stages_for(asset: MediaAsset) -> list[str]:
 def params_hash(stage: str, ws: Workspace, asset: MediaAsset) -> str:
     s = ws.settings
     params: dict[str, object] = {"stage": stage, "hash": asset.content_hash}
+    probe = asset.analysis.get("probe")
+    facts = probe.detail if probe is not None else {}
     if stage == "segments":
         params |= {
             "segmenter": s.segmenter, "threshold": s.scene_threshold,
             "min": s.min_shot_seconds, "max": s.max_segment_seconds,
             "split": asset.role != MediaRole.REFERENCE_RENDER,
         }
+        if facts.get("interlaced"):
+            # Before the stuck-decode guard, interlaced files could get no cuts at all.
+            params["decode_guard"] = 1
     elif stage == "visual":
         params |= {"fps": s.visual_sample_fps, "width": s.frame_width, "n": s.frames_per_shot,
                    "segments": (asset.analysis.get("segments") or StageResult(
                        status=StageStatus.PENDING)).params_hash}
+        if display_dimensions(asset) != asset.display_size:
+            # Anamorphic: frames are sampled at the display aspect.
+            params["display"] = list(display_dimensions(asset) or ())
     elif stage == "transcript":
         params |= {"transcriber": s.transcriber, "model": s.whisper_model,
                    "sidecar": _sidecar_fingerprint(ws, asset)}
     elif stage == "audio":
-        params |= {"beats": asset.role in (MediaRole.MUSIC, MediaRole.REFERENCE_RENDER)}
+        beats = asset.role in (MediaRole.MUSIC, MediaRole.REFERENCE_RENDER)
+        params |= {"beats": beats, "loudness": audio_mod.LOUDNESS_METHOD}
+        if beats:
+            # A new tracker version, or installing/removing librosa, re-runs the stage.
+            params |= {"tracker": audio_mod.BEAT_METHOD,
+                       "librosa": has_package("librosa")}
     blob = json.dumps(params, sort_keys=True, default=str).encode()
     return hashlib.sha1(blob).hexdigest()[:12]
 

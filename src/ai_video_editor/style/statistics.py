@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ai_video_editor.analysis.speech_pauses import MIN_PAUSE, SpeechTiming, speech_timing
 from ai_video_editor.domain.common import Provenance
 from ai_video_editor.domain.models import (
     AssetStatus,
@@ -57,6 +58,7 @@ class TimelineContext:
     audio: dict[str, AudioFeatures] = field(default_factory=dict)
     shots: dict[str, list[Shot]] = field(default_factory=dict)
     footage_seconds: float = 0.0
+    _timings: dict[str, SpeechTiming] = field(default_factory=dict, repr=False)
 
     @property
     def v1(self) -> list[EditDecision]:
@@ -98,6 +100,16 @@ class TimelineContext:
         if tr is None:
             return None
         return tr.speech_seconds_between(d.source_start_seconds, d.source_end_seconds) / d.speed
+
+    def timing(self, d: EditDecision) -> SpeechTiming | None:
+        """Spoken spans of a decision's (transcribed) source asset; None if unknown."""
+        asset = self.mapped(d)
+        if asset is None or not asset.stage_complete("transcript"):
+            return None
+        if asset.id not in self._timings:
+            self._timings[asset.id] = speech_timing(self.transcripts.get(asset.id),
+                                                    self.audio.get(asset.id))
+        return self._timings[asset.id]
 
 
 def load_context(ws: Workspace, timeline: ReferenceTimeline) -> TimelineContext:
@@ -362,6 +374,7 @@ def compute_statistics(ctxs: list[TimelineContext], prov: Provenance) -> Profile
     _music_stats(stats, ctxs, prov)
     if prov == Provenance.TIMELINE:
         _order_stats(stats, ctxs, prov)
+        _pause_stats(stats, ctxs, prov)
     infer_driver(stats)
     infer_ordering(stats)
     return stats
@@ -418,6 +431,90 @@ def _padding(ctx: TimelineContext, d: EditDecision, pre: list[float], post: list
         pre.append(lead)
     if -0.5 <= tail <= 3.0:
         post.append(tail)
+
+
+# A jump cut counts as removing a pause only when it removed at least this much silence.
+MIN_REMOVED_PAUSE = 0.1
+# Bounds for the inferred longest kept pause.
+MAX_KEPT_PAUSE_RANGE = (0.25, 3.0)
+
+
+def _pause_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Provenance
+                 ) -> None:
+    """Pauses the creator kept inside speech clips and pauses they cut out of a take.
+
+    Kept: gaps of at least ``MIN_PAUSE`` between spoken spans that both lie inside one
+    V1 clip. Removed: consecutive V1 clips from the same take whose skipped source range
+    holds no speech; the original length of that pause is recorded. Both in timeline
+    seconds (divided by clip speed).
+    """
+    kept: list[float] = []
+    removed: list[float] = []
+    methods: set[str] = set()
+    sources = 0
+    for ctx in ctxs:
+        before = len(kept) + len(removed)
+        v1 = ctx.v1
+        for d in v1:
+            timing = ctx.timing(d)
+            if timing is None:
+                continue
+            pauses = [p for p in timing.pauses(d.source_start_seconds, d.source_end_seconds)
+                      if p.start > d.source_start_seconds and p.end < d.source_end_seconds]
+            kept += [p.duration / d.speed for p in pauses]
+            if pauses:
+                methods.add(timing.method)
+        for a, b in itertools.pairwise(v1):
+            if a.media_asset_id != b.media_asset_id or a.speed != b.speed:
+                continue
+            skipped = b.source_start_seconds - a.source_end_seconds
+            timing = ctx.timing(a)
+            if timing is None or not MIN_REMOVED_PAUSE <= skipped < 30.0:
+                continue
+            pause = timing.pause_containing(a.source_end_seconds, b.source_start_seconds)
+            if pause is not None and pause.duration >= MIN_PAUSE:
+                removed.append(pause.duration / a.speed)
+                methods.add(timing.method)
+        if len(kept) + len(removed) > before:
+            sources += 1
+    if not sources:
+        return
+    how = f"speech timing from {', '.join(sorted(methods))}"
+    stats.kept_pause = _dist(kept, sources, prov, note=how)
+    stats.removed_pause = _dist(removed, sources, prov, note=how)
+    inferred = infer_max_kept_pause(kept, removed)
+    if inferred is not None:
+        value, errors = inferred
+        lo, hi = MAX_KEPT_PAUSE_RANGE
+        n = len(kept) + len(removed)
+        stats.max_kept_pause = Stat(
+            value=float(np.clip(value, lo, hi)), n=n, sources=sources, provenance=prov,
+            confidence=confidence_for(n, sources),
+            note=f"longest pause kept: threshold separating {len(kept)} kept from "
+                 f"{len(removed)} removed pauses ({errors} on the wrong side); {how}")
+
+
+def infer_max_kept_pause(kept: list[float], removed: list[float]) -> tuple[float, int] | None:
+    """Threshold ``t`` that best separates kept pauses (<= t) from removed ones (> t).
+
+    Candidates are each kept pause and just below each removed pause; the one with the
+    fewest pauses on the wrong side wins. Ties go to the shorter threshold: the longest
+    pause the creator was seen keeping, not an extrapolation towards the pauses they cut.
+    Returns the threshold and its error count.
+    """
+    if not kept and not removed:
+        return None
+    k = np.sort(np.asarray(kept, dtype=float))
+    r = np.sort(np.asarray(removed, dtype=float))
+    candidates = sorted(set(k.tolist()) | {x * 0.999 for x in r.tolist()})
+    best: tuple[int, float] | None = None
+    for t in candidates:
+        errors = int(k.size - np.searchsorted(k, t, side="right")
+                     + np.searchsorted(r, t, side="right"))
+        if best is None or errors < best[0]:  # ascending t: ties keep the shorter
+            best = (errors, t)
+    assert best is not None
+    return best[1], best[0]
 
 
 def _music_stats(stats: ProfileStatistics, ctxs: list[TimelineContext], prov: Provenance

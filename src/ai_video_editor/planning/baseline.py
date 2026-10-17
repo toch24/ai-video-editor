@@ -121,7 +121,7 @@ def _usable_material(ctx: PlanningContext, speechy: bool) -> float:
     """Upper bound on what the planner could have assembled, for honest warnings."""
     if speechy:
         pad = max(0.0, ctx.pad_pre) + max(0.0, ctx.pad_post)
-        speech = [c.duration + pad for c in ctx.ranked if c.kind == "speech"]
+        speech = [ctx.speech_length(c) + pad for c in ctx.ranked if c.kind == "speech"]
         if speech:
             return sum(speech)
     visual = [c.duration for c in ctx.ranked if c.kind == "visual"]
@@ -151,10 +151,12 @@ def select_speech_units(ctx: PlanningContext, units: list[Candidate], budget: fl
                         ) -> tuple[list[tuple[Candidate, float, float]], float]:
     """Choose (unit, start, end) ranges, never cutting inside a sentence.
 
-    Returns the ranges and the share of the creator's speech padding to keep.
+    Returns the ranges and the share of the creator's speech padding to keep. Lengths
+    are counted after pause tightening (``PlanningContext.speech_length``).
     """
     pad = max(0.0, ctx.pad_pre) + max(0.0, ctx.pad_post)
-    total = sum(c.duration + pad for c in units)
+    length = ctx.speech_length
+    total = sum(length(c) + pad for c in units)
     chosen: list[tuple[Candidate, float, float]] = []
     if total <= budget:
         for c in sorted(units, key=lambda c: -c.score):
@@ -174,14 +176,14 @@ def select_speech_units(ctx: PlanningContext, units: list[Candidate], budget: fl
             if any(near_duplicate(c, o) for o, _, _ in chosen):
                 continue
             remaining = section_budget - spent
-            if c.duration + pad <= remaining * 1.15:
+            if length(c) + pad <= remaining * 1.15:
                 chosen.append((c, c.source_start, c.source_end))
-                spent += c.duration + pad
+                spent += length(c) + pad
             elif remaining >= 3.0 and len(c.sentences) > 1:
-                start, end = ctx.pool.sentence_trim(c, remaining - pad)
-                if end - start + pad <= remaining * 1.15:
+                start, end = ctx.sentence_trim(c, remaining - pad)
+                if length(c, start, end) + pad <= remaining * 1.15:
                     chosen.append((c, start, end))
-                    spent += end - start + pad
+                    spent += length(c, start, end) + pad
             else:
                 leftovers.append(c)
         used += spent
@@ -190,9 +192,9 @@ def select_speech_units(ctx: PlanningContext, units: list[Candidate], budget: fl
             break
         if any(o.id == c.id or near_duplicate(c, o) for o, _, _ in chosen):
             continue
-        if used + c.duration + pad <= budget + ctx.tolerance:
+        if used + length(c) + pad <= budget + ctx.tolerance:
             chosen.append((c, c.source_start, c.source_end))
-            used += c.duration + pad
+            used += length(c) + pad
     return _fit_speech(ctx, chosen, units, budget, pad)
 
 
@@ -213,7 +215,7 @@ def _fit_speech(ctx: PlanningContext, chosen: list[tuple[Candidate, float, float
     lo, hi = budget - ctx.tolerance, budget + ctx.tolerance
 
     def raw(rs: list[tuple[Candidate, float, float]]) -> float:
-        return sum(e - s for _, s, e in rs)
+        return sum(ctx.speech_length(c, s, e) for c, s, e in rs)
 
     def tight(rs: list[tuple[Candidate, float, float]]) -> float:
         return raw(rs) + len(rs) * pad * MIN_PAD_SCALE
@@ -230,7 +232,7 @@ def _fit_speech(ctx: PlanningContext, chosen: list[tuple[Candidate, float, float
         for r in weakest:  # trim a long unit to whole sentences first: no line is lost
             c, s, e = r
             if len(c.sentences) > 1:
-                ts, te = ctx.pool.sentence_trim(c, e - s - over)
+                ts, te = ctx.sentence_trim(c, ctx.speech_length(c, s, e) - over)
                 if te - ts < e - s:
                     options.append([x if x is not r else (c, ts, te) for x in chosen])
         options += [[x for x in chosen if x is not r] for r in weakest]
@@ -244,9 +246,9 @@ def _fit_speech(ctx: PlanningContext, chosen: list[tuple[Candidate, float, float
                 continue
             room = hi - tight(chosen) - pad * MIN_PAD_SCALE
             start, end = c.source_start, c.source_end
-            if end - start > room and len(c.sentences) > 1:
-                start, end = ctx.pool.sentence_trim(c, room)
-            if end - start <= room + 1e-9:
+            if ctx.speech_length(c) > room and len(c.sentences) > 1:
+                start, end = ctx.sentence_trim(c, room)
+            if ctx.speech_length(c, start, end) <= room + 1e-9:
                 chosen.append((c, start, end))
                 ids.add(c.id)
     full = raw(chosen) + len(chosen) * pad
@@ -283,6 +285,47 @@ def _speech_placements(ctx: PlanningContext, ranges: list[tuple[Candidate, float
     return out
 
 
+def tighten_pauses(ctx: PlanningContext, placements: list[Placement]) -> list[Placement]:
+    """Split speech clips at pauses longer than the creator's maximum kept pause.
+
+    Each long pause between two transcript segments is cut out, keeping the creator's
+    lead-in/tail on either side, which leaves a jump cut inside the take (``cutaways``
+    may cover it). Cuts land only in pauses between segments, never inside a word or a
+    segment, and never leave a piece shorter than the minimum shot. Adds a plan note.
+    """
+    out: list[Placement] = []
+    count, total = 0, 0.0
+    methods: set[str] = set()
+    for p in placements:
+        cand = ctx.pool.by_id.get(p.candidate_id or "")
+        if p.track != Track.V1 or cand is None or cand.kind != "speech":
+            out.append(p)
+            continue
+        methods.add(ctx.speech_timing(p.media_asset_id).method)
+        cut = ctx.tightening(p.media_asset_id, p.source_start, p.source_end)
+        if not cut.removed:
+            out.append(p)
+            continue
+        count += len(cut.removed)
+        total += sum(r.duration for r in cut.removed) / p.speed
+        for k, (start, end) in enumerate(cut.pieces):
+            piece = dataclasses.replace(p, source_start=start, source_end=end,
+                                        evidence=list(p.evidence))
+            if k:
+                gap = cut.removed[k - 1]
+                piece.transition = PlanTransition()
+                piece.rationale = (f"{p.rationale} (continues; {gap.duration:.1f}s of a "
+                                   "long pause cut before it)")
+            else:
+                piece.transition = p.transition.model_copy()
+            out.append(piece)
+    ctx.notes.append(
+        f"speech: pause tightening removed {count} pause(s) totalling {total:.1f}s; "
+        f"max kept pause {ctx.max_pause:.2f}s [{ctx.max_pause_source}]"
+        + (f"; speech timing from {', '.join(sorted(methods))}" if methods else ""))
+    return out
+
+
 def speech_backbone(ctx: PlanningContext, warnings: list[str], budget: float | None = None
                     ) -> list[Placement]:
     budget = ctx.target if budget is None else budget
@@ -296,7 +339,7 @@ def speech_backbone(ctx: PlanningContext, warnings: list[str], budget: float | N
         intro_len = float(np.clip(0.1 * ctx.target, 3.0, 15.0))
     ranges, pad_scale = select_speech_units(ctx, speech, budget - intro_len)
     ranges.sort(key=lambda r: r[0].order_key)
-    body = _speech_placements(ctx, ranges, pad_scale=pad_scale)
+    body = tighten_pauses(ctx, _speech_placements(ctx, ranges, pad_scale=pad_scale))
     if intro_len:
         intro = picture_sequence(ctx, intro_len, warnings, exclude={c.id for c, _, _ in ranges},
                                  label="intro", on_beat=bool(ctx.music),
@@ -338,13 +381,13 @@ def script_assembly(ctx: PlanningContext, warnings: list[str]) -> list[Placement
     if missing:
         warnings.append(f"{missing} of {len(lines)} script lines have no matching take")
     pad = max(0.0, ctx.pad_pre) + max(0.0, ctx.pad_post)
-    total = sum(c.duration + pad for _, c in chosen)
+    total = sum(ctx.speech_length(c) + pad for _, c in chosen)
     limit = ctx.target + ctx.tolerance
     pad_scale = 1.0
     if ctx.request.strict_duration and total > limit and pad > 0:
         # Tighten lead-ins/tails before giving up any line of the script.
         pad_scale = max(0.0, 1.0 - (total - limit) / (pad * len(chosen)))
-        total = sum(c.duration + pad * pad_scale for _, c in chosen)
+        total = sum(ctx.speech_length(c) + pad * pad_scale for _, c in chosen)
         if pad_scale < 1.0:
             ctx.notes.append(f"script: speech padding tightened to {pad_scale:.0%} to fit")
     if ctx.request.strict_duration and total > limit:
@@ -354,12 +397,13 @@ def script_assembly(ctx: PlanningContext, warnings: list[str]) -> list[Placement
                 break
             chosen.remove((i, c))
             dropped.append(i + 1)
-            total -= c.duration + pad * pad_scale
+            total -= ctx.speech_length(c) + pad * pad_scale
         warnings.append(f"dropped script lines {sorted(dropped)} to fit the target duration; "
                         "use --no-strict-duration to keep every line")
     ctx.notes.append(f"script: {len(chosen)} lines assembled from best takes")
     ranges = [(c, c.source_start, c.source_end) for _, c in chosen]
-    return _speech_placements(ctx, ranges, rationale_prefix="script line", pad_scale=pad_scale)
+    return tighten_pauses(ctx, _speech_placements(ctx, ranges, rationale_prefix="script line",
+                                                  pad_scale=pad_scale))
 
 
 # ---------------------------------------------------------------------- picture

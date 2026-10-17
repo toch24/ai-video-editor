@@ -37,7 +37,7 @@ def test_ntsc_v1_round_trip(ws, lib, fmt, fps) -> None:  # noqa: F811
     plan = hand_plan(proj, assets)
     plan.output = OutputSettings(fps=fps)
     _, _, report, tracks = roundtrip(ws, proj, assets, plan, fmt)
-    want = expected_v1(plan, assets, centred=fmt in CENTRED, keep_speed=fmt in ("otio", "edl"),
+    want = expected_v1(plan, assets, centred=fmt in CENTRED, keep_speed=fmt != "fcpx_xml",
                        keep_trans=fmt != "fcpx_xml")
     got = tracks[("video", 1)]
     assert_segs(got, want, f"{fmt}@{fps}")

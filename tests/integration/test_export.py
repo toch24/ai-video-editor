@@ -176,7 +176,7 @@ def test_hand_plan_v1_round_trip(ws, lib, fmt) -> None:
     plan = hand_plan(proj, assets)
     _, _, _, tracks = roundtrip(ws, proj, assets, plan, fmt)
     want = expected_v1(plan, assets, centred=fmt in CENTRED,
-                       keep_speed=fmt in ("otio", "edl"),
+                       keep_speed=fmt != "fcpx_xml",
                        keep_trans=fmt != "fcpx_xml")
     got = tracks[("video", 1)]
     assert_segs(got, want, fmt)
@@ -227,10 +227,10 @@ def test_hand_plan_other_tracks(ws, lib, fmt) -> None:
     assert report.timeline.video_track_count == 2 and report.timeline.audio_track_count == 2
     assert near(report.timeline.duration_seconds or 0.0, 6.52)
     assert not report.unmapped
-    if fmt == "otio":
+    # only FCPX loses the 2x clip's speed
+    assert any("clip speed" in w for w in warnings) == (fmt == "fcpx_xml")
+    if fmt != "fcpx_xml":
         assert warnings == []
-    else:
-        assert any("clip speed" in w for w in warnings)
 
 
 def test_speed_is_preserved_only_where_the_format_carries_it(ws, lib) -> None:
@@ -243,8 +243,8 @@ def test_speed_is_preserved_only_where_the_format_carries_it(ws, lib) -> None:
         speeds[fmt] = fast.speed
         # the 2x clip still occupies one second of programme either way
         assert near(fast.end - fast.at, 1.0)
-        assert bool(any("clip speed" in w for w in warnings)) == (fmt in ("fcp_xml", "fcpx_xml"))
-    assert speeds == {"otio": 2.0, "fcp_xml": 1.0, "fcpx_xml": 1.0, "edl": 2.0}
+        assert bool(any("clip speed" in w for w in warnings)) == (fmt == "fcpx_xml")
+    assert speeds == {"otio": 2.0, "fcp_xml": 2.0, "fcpx_xml": 1.0, "edl": 2.0}
 
 
 def test_fcpx_reports_dropped_transitions(ws, lib) -> None:
@@ -339,9 +339,13 @@ def test_non_integer_frames_and_different_output_fps(ws, lib) -> None:
     proj, assets = lib
     plan = hand_plan(proj, assets)
     plan.output = OutputSettings(fps=30.0)
-    # nudge everything off the 30 fps grid
+    # nudge everything after the first V1 clip off the 30 fps grid; that clip grows by the
+    # same 0.01 s so V1 still starts at 0 without a gap (export validates the plan)
     for c in plan.clips:
-        c.timeline_start_seconds += 0.01
+        if c.id == "v1a":
+            c.source_end_seconds += 0.01
+        else:
+            c.timeline_start_seconds += 0.01
     for fmt in ("otio", "fcp_xml"):
         report = import_timeline(ws, proj, export_plan(ws, plan, fmt)[0], rate=30.0)
         names = {a.id: n for n, a in assets.items()}
@@ -381,7 +385,7 @@ def test_planner_output_round_trips(ws, lib, fmt) -> None:
         music_asset_ids=[assets["music.wav"].id])).plan
     _, _, _, tracks = roundtrip(ws, proj, assets, plan, fmt)
     want = expected_v1(plan, assets, centred=fmt in CENTRED,
-                       keep_speed=fmt in ("otio", "edl"), keep_trans=fmt != "fcpx_xml")
+                       keep_speed=fmt != "fcpx_xml", keep_trans=fmt != "fcpx_xml")
     got = tracks[("video", 1)]
     assert_segs(got, want, f"planner/{fmt}")
     assert near(got[-1].end, plan.program_duration, 2 * FRAME)

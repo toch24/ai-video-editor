@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ai_video_editor.analysis.speech_pauses import SpeechTiming, Tightening, speech_timing, tighten
 from ai_video_editor.domain.common import Provenance
 from ai_video_editor.domain.models import (
     AudioFeatures,
@@ -62,6 +63,12 @@ def parse_aspect(text: str) -> float:
     if not 0.2 <= value <= 5:
         raise EditorError(f"unsupported aspect ratio '{text}'")
     return value
+
+
+# Longest pause kept inside speech when neither the creator's edits nor an explicit
+# preference say otherwise. Labelled ``default`` wherever it is used.
+DEFAULT_MAX_KEPT_PAUSE = 0.8
+MAX_KEPT_PAUSE_BOUNDS = (0.2, 5.0)
 
 
 def _even(x: float) -> int:
@@ -202,6 +209,11 @@ class PlanningContext:
     offset_prior: float | None = None
     min_shot: float = 0.5
     max_shot: float | None = None
+    max_pause: float = DEFAULT_MAX_KEPT_PAUSE
+    max_pause_source: str = "default"
+    _timings: dict[str, SpeechTiming] = field(default_factory=dict, repr=False)
+    _tightenings: dict[tuple[str, float, float], Tightening] = field(default_factory=dict,
+                                                                     repr=False)
 
     # ------------------------------------------------------------------ build
 
@@ -474,6 +486,24 @@ class PlanningContext:
         if s.speech_padding_post and s.speech_padding_post.distribution.n >= 3:
             self.pad_post = float(np.clip(s.speech_padding_post.distribution.median, -0.2, 2.0))
             self.note("tail after speech", f"{self.pad_post:.2f}s", "profile")
+        self._resolve_max_pause()
+
+    def _resolve_max_pause(self) -> None:
+        s, lo, hi = self.stats, *MAX_KEPT_PAUSE_BOUNDS
+        if self.prefs.max_pause_seconds:
+            self.max_pause, self.max_pause_source = self.prefs.max_pause_seconds, \
+                "explicit preference"
+        elif s.max_kept_pause and s.max_kept_pause.confidence != Confidence.NONE:
+            self.max_pause = float(np.clip(s.max_kept_pause.value, lo, hi))
+            self.max_pause_source = "profile"
+        else:
+            self.max_pause, self.max_pause_source = DEFAULT_MAX_KEPT_PAUSE, "default"
+        if self.driver in (EditDriver.SPEECH, EditDriver.MIXED) or \
+                self.ordering == Ordering.SCRIPT:
+            detail = self.max_pause_source
+            if self.max_pause_source == "profile" and s.max_kept_pause:
+                detail += f", n={s.max_kept_pause.n}, {s.max_kept_pause.confidence.value}"
+            self.note("max kept pause", f"{self.max_pause:.2f}s", detail)
 
     # ------------------------------------------------------------------ helpers
 
@@ -490,6 +520,44 @@ class PlanningContext:
         if self.max_shot:
             length = min(length, self.max_shot)
         return max(self.min_shot, length)
+
+    def speech_timing(self, asset_id: str) -> SpeechTiming:
+        """Spoken spans of a footage asset (words, silence-trimmed or plain segments)."""
+        if asset_id not in self._timings:
+            audio = next(iter(self.ws.repo.list(AudioFeatures, media_asset_id=asset_id)), None)
+            self._timings[asset_id] = speech_timing(self.pool.transcripts.get(asset_id), audio)
+        return self._timings[asset_id]
+
+    def tightening(self, asset_id: str, start: float, end: float) -> Tightening:
+        """Pieces of the source range ``[start, end]`` left after cutting out pauses
+        longer than ``max_pause``, keeping the creator's speech padding at each cut."""
+        key = (asset_id, start, end)
+        if key not in self._tightenings:
+            self._tightenings[key] = tighten(
+                self.speech_timing(asset_id), start, end, max_kept=self.max_pause,
+                keep_pre=self.pad_pre, keep_post=self.pad_post, min_piece=self.min_shot,
+                fps=self.output.fps)
+        return self._tightenings[key]
+
+    def speech_length(self, cand: Candidate, start: float | None = None,
+                      end: float | None = None) -> float:
+        """Length of a speech range once its long pauses are cut out (padding excluded).
+
+        Tightening is measured on the range with the creator's full padding, as it is
+        placed, so selection budgets match the clips the planner produces.
+        """
+        s = cand.source_start if start is None else start
+        e = cand.source_end if end is None else end
+        if cand.kind != "speech":
+            return e - s
+        cut = self.tightening(cand.media_asset_id, s - max(0.0, self.pad_pre),
+                              e + max(0.0, self.pad_post))
+        return e - s - sum(p.duration for p in cut.removed)
+
+    def sentence_trim(self, cand: Candidate, max_length: float) -> tuple[float, float]:
+        """Longest whole-sentence prefix whose tightened length fits ``max_length``."""
+        return self.pool.sentence_trim(
+            cand, max_length, length=lambda s, e: self.speech_length(cand, s, e))
 
     def beat_grid(self) -> list[float]:
         """Beat times on the program timeline (music bed starts at 0)."""

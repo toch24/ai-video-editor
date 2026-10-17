@@ -132,11 +132,16 @@ EVENT_TYPE = {
 }
 
 
-def relayout(plan: EditPlan, v1_order: list[PlanClip]) -> list[str]:
+def relayout(plan: EditPlan, v1_order: list[PlanClip], *, clamp: bool = True) -> list[str]:
     """Recompute V1 positions in the given order (ripple); keep V2/M1 inside the program.
 
     Transitions belong to the incoming clip. They are clamped exactly like the compiler
     does so a corrected plan always passes the same validation as a generated one.
+
+    With ``clamp=False`` a crossfade keeps its requested length whenever that is still
+    valid (shorter than both neighbours) instead of being cut to 0.45 x the shorter
+    clip. Callers that restored handles for an NLE dissolve need this: the overlap is
+    what reproduces the editor's cut points, and clamping it would push later clips late.
     """
     warnings: list[str] = []
     t = 0.0
@@ -150,6 +155,10 @@ def relayout(plan: EditPlan, v1_order: list[PlanClip]) -> list[str]:
         if prev is not None and trans.type == "crossfade":
             d = round(min(trans.duration_seconds, 0.45 * clip.timeline_duration,
                           0.45 * prev.timeline_duration), 3)
+            if (not clamp and d >= MIN_TRANSITION and d < trans.duration_seconds - 1e-6
+                    and trans.duration_seconds < min(prev.timeline_duration,
+                                                     clip.timeline_duration) - 1e-3):
+                d = round(trans.duration_seconds, 4)
             clip.transition_in = (PlanTransition(type="crossfade", duration_seconds=d)
                                   if d >= MIN_TRANSITION else PlanTransition())
             start = t - clip.transition_in.duration_seconds
